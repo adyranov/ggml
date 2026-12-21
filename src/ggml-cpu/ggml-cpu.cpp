@@ -1,5 +1,6 @@
 #include "ggml-backend.h"
 #include "ggml-backend-impl.h"
+#include "ggml-ext.h"
 #include "ggml-cpu.h"
 #include "repack.h"
 #include "traits.h"
@@ -468,6 +469,9 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
                 // with use_ref it takes the general path instead, so src1 has to pass the check below too
                 return false;
             }
+            if (src0->type == GGML_TYPE_I8) {
+                return false;
+            }
             // F16 in src1 is widened into the F32 work buffer, BF16 is widened or converted to vec_dot_type
             return src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16 ||
                    src1->type == ggml_get_type_traits_cpu(src0->type)->vec_dot_type ||
@@ -757,7 +761,27 @@ static ggml_backend_feature * ggml_backend_cpu_get_features(ggml_backend_reg_t r
     GGML_UNUSED(reg);
 }
 
+static enum ggml_status ggml_backend_cpu_ext_parallel(ggml_backend_t backend, ggml_tensor * output,
+                                                      ggml_custom_op_t callback, void * user_data) {
+    if (!ggml_backend_is_cpu(backend) || !output || !callback) {
+        return GGML_STATUS_FAILED;
+    }
+    ggml_tensor node = *output;
+    ggml_custom_op_params params = { callback, GGML_N_TASKS_MAX, user_data };
+    node.op = GGML_OP_CUSTOM;
+    node.flags |= GGML_TENSOR_FLAG_COMPUTE;
+    memcpy(node.op_params, &params, sizeof(params));
+    ggml_tensor * nodes[] = { &node };
+    ggml_cgraph graph = {};
+    graph.n_nodes = 1;
+    graph.nodes = nodes;
+    return ggml_backend_cpu_graph_compute(backend, &graph);
+}
+
 static void * ggml_backend_cpu_get_proc_address(ggml_backend_reg_t reg, const char * name) {
+    if (strcmp(name, "ggml_ext_cpu_parallel_v1") == 0) {
+        return (void *) ggml_backend_cpu_ext_parallel;
+    }
     if (strcmp(name, "ggml_backend_set_n_threads") == 0) {
         ggml_backend_set_n_threads_t fct = ggml_backend_cpu_set_n_threads;
         return (void *)fct;

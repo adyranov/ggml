@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-    #define GGML_BACKEND_API_VERSION 3
+    #define GGML_BACKEND_API_VERSION 4
 
     //
     // Backend buffer type
@@ -135,6 +135,11 @@ extern "C" {
         struct ggml_tensor * (*add_scratch)(void * user_data, size_t nbytes, struct ggml_tensor * first, struct ggml_tensor * last);
 
         void * user_data;
+        // Optional: omit storage for a fused intermediate. The tensor must have no
+        // existing allocation, external consumers, input/output flags, or storage
+        // needed by the output.
+        // Preserve external input lifetimes with add_alloc_dep.
+        void (*skip_alloc)(void * user_data, struct ggml_tensor * tensor);
     };
 
     struct ggml_backend_i {
@@ -172,6 +177,14 @@ extern "C" {
 
         // (optional) sort/optimize the nodes in the graph
         void                      (*graph_optimize)    (ggml_backend_t backend, struct ggml_cgraph * cgraph, struct ggml_backend_graph_optimize_params * params);
+
+        // Optional. Query must never block. Ordered execution permits reusing the
+        // graph arena on the same queue after recording a completion event.
+        bool (*event_query)(ggml_backend_event_t event);
+        bool ordered_execution;
+        // A wait can be enqueued without blocking the host. The queue retains
+        // any native resources it needs after the recording has completed.
+        bool device_event_wait;
     };
 
     struct ggml_backend {

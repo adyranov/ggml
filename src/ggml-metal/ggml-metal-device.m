@@ -1504,6 +1504,11 @@ void ggml_metal_device_event_free(ggml_metal_device_t dev, ggml_metal_event_t ev
     }
 }
 
+bool ggml_metal_event_query(ggml_metal_event_t ev) {
+    id<MTLSharedEvent> event = ev->obj;
+    return event.signaledValue >= (uint64_t) atomic_load_explicit(&ev->value, memory_order_relaxed);
+}
+
 void ggml_metal_device_event_synchronize(ggml_metal_device_t dev, ggml_metal_event_t ev) {
     id<MTLSharedEvent> event = ev->obj;
     const bool res = [event waitUntilSignaledValue:atomic_load_explicit(&ev->value, memory_order_relaxed) timeoutMS:60000];
@@ -1581,6 +1586,9 @@ static bool ggml_metal_supports_cpy_type(enum ggml_type tsrc, enum ggml_type tds
             tdst == GGML_TYPE_F32 ||
             tdst == GGML_TYPE_F16 ||
             tdst == GGML_TYPE_BF16;
+    }
+    if (tsrc == GGML_TYPE_F8_E5M2) {
+        return tdst == GGML_TYPE_F16 || tdst == GGML_TYPE_BF16;
     }
     if (tdst == GGML_TYPE_F8_E4M3) {
         return tsrc == GGML_TYPE_F32 ||
