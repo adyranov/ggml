@@ -4443,16 +4443,17 @@ struct test_l2_norm_batch : public test_case {
 struct test_mul_mat_id_glu_bias : public test_case {
     const ggml_type type;
     const int64_t n;
+    const int64_t n_embd;
 
-    test_mul_mat_id_glu_bias(ggml_type type, int64_t n) : type(type), n(n) {}
+    test_mul_mat_id_glu_bias(ggml_type type, int64_t n, int64_t n_embd = 512) : type(type), n(n), n_embd(n_embd) {}
 
-    std::string vars() override { return VARS_TO_STR2(type, n); }
+    std::string vars() override { return n_embd == 512 ? VARS_TO_STR2(type, n) : VARS_TO_STR3(type, n, n_embd); }
     std::string op_desc(ggml_tensor *) override { return "MUL_MAT_ID_GLU_BIAS"; }
     bool run_whole_graph() override { return true; }
     double max_nmse_err() override { return 5e-4; }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        const int64_t n_embd = 512, n_ff = 256, n_expert = 8, n_used = 4;
+        const int64_t n_ff = 256, n_expert = 8, n_used = 4;
 
         ggml_tensor * input = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, 1, n);
         ggml_tensor * ids   = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n);
@@ -5546,6 +5547,10 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         for (int64_t n : { 1, 2, 5 }) {
             test_cases.emplace_back(new test_mul_mat_id_glu_bias(type, n));
         }
+    }
+    // IQ expert matrices whose rows hold whole 32-value chunks per lane, with a partial last row group
+    for (ggml_type type : { GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S }) {
+        test_cases.emplace_back(new test_mul_mat_id_glu_bias(type, 1, 2048));
     }
 }
 #ifdef _MSC_VER

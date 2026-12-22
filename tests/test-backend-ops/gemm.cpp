@@ -1391,6 +1391,20 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         }
     }
 
+    // few weight rows with long rows at prompt batches (routers, low-rank projections): K split across threadgroups
+    for (ggml_type type_a : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_IQ3_S}) {
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32,  64, 512, 4608, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 260, 100, 8192, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 128,  40, 2816, {2, 1}, {1, 1}));
+    }
+
+    // mat-vec rows a whole number of KB apart, odd row counts and a broadcast batch
+    for (ggml_type type_a : {GGML_TYPE_Q4_1, GGML_TYPE_Q5_1, GGML_TYPE_Q5_0}) {
+        const int64_t k = type_a == GGML_TYPE_Q5_0 ? 16384 : 8192;
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32,  67, 1, k, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 256, 1, k, {2, 3}, {1, 1}));
+    }
+
     // small K at batch > 8, e.g. LoRA B matrices with K = rank
     for (ggml_type type_a : {GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_BF16}) {
         for (int64_t k : {16, 32, 48}) {
@@ -1576,6 +1590,14 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
 
     // testing very large N
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 16, 2105344, 32, {1, 1}, {1, 1}));
+    // IQ mat-vecs over large matrices: the grid in threadgroup memory and K split across the simdgroups
+    for (ggml_type t : {GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_XXS}) {
+        test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 4100, 1, 4096, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 4100, 1, 6656, {1, 1}, {1, 1}));
+    }
+    // many more column tiles than row tiles, partial in both
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16,  GGML_TYPE_F32, 96, 2001, 128, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_0, GGML_TYPE_F32, 96, 2001, 128, {2, 1}, {1, 1}));
 
 #if 0
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F16, 16, 8400000, 32, {1, 1}, {1, 1}));
@@ -2296,6 +2318,12 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     // odd k with few tokens, e.g. lora_b of a rank 1 LoRA on expert weights
     for (int n : {1, 2}) {
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F32, GGML_TYPE_F32, 4, 2, false, 32, n, 1));
+    }
+
+    // IQ expert matrices whose rows hold whole 32-value chunks per lane, with a partial last row group
+    for (ggml_type type : { GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S }) {
+        test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 16, 4, false, 512, 1, 2048));
+        test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 16, 4, false, 1000, 1, 2048));
     }
 
     // gpt-oss issue with Vulkan mmq_id

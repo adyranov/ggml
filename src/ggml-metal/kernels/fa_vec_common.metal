@@ -286,7 +286,7 @@ kernel void kernel_flash_attn_ext_vec(
                 } else {
                     FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
                         pm[qq] = (device const half *) (mask) +
-                            (iq1*Q + qq)*C +
+                            (args.nhqg ? 0 : iq1*Q + qq)*C +
                             (iq2%args.ne32)*(C*args.ne31) +
                             (iq3%args.ne33)*(C*args.ne31*args.ne32);
                     }
@@ -724,7 +724,7 @@ kernel void kernel_flash_attn_ext_vec(
                 continue;
             }
 
-            const int64_t rid = iq3*args.ne2*args.ne1 + iq2 + iq1_q*args.ne1;
+            const int64_t rid = iq3*args.ne2*args.ne1 + (args.nhqg ? iq2*args.nhqg + qq : iq2 + iq1_q*args.ne1);
 
             const float Sval = NWG == 1 ? (ss[2*qq + 0] == 0.0f ? 0.0f : 1.0f/ss[2*qq + 0]) : 1.0f;
 

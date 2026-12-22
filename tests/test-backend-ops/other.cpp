@@ -708,16 +708,18 @@ struct test_argmax : public test_case {
     const std::array<int64_t, 4> ne;
     const bool neg_inf;
     const bool non_cont;
+    const bool ties;
 
     std::string vars() override {
-        return VARS_TO_STR4(type, ne, neg_inf, non_cont);
+        return VARS_TO_STR5(type, ne, neg_inf, non_cont, ties);
     }
 
     test_argmax(ggml_type type = GGML_TYPE_F32,
             std::array<int64_t, 4> ne = {10, 100, 1, 1},
             bool neg_inf = false,
-            bool non_cont = false)
-        : type(type), ne(ne), neg_inf(neg_inf), non_cont(non_cont) {}
+            bool non_cont = false,
+            bool ties = false)
+        : type(type), ne(ne), neg_inf(neg_inf), non_cont(non_cont), ties(ties) {}
 
     bool run_whole_graph() override { return neg_inf; }
 
@@ -749,11 +751,11 @@ struct test_argmax : public test_case {
                 std::vector<float> data(ggml_nelements(t), -INFINITY);
                 ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(float));
             } else if (t->type == GGML_TYPE_F32) {
-                // initialize with unique values to avoid ties
+                // unique values, or with ties the upper half shares the maximum and the lowest index wins
                 for (int64_t r = 0; r < ggml_nrows(t); r++) {
                     std::vector<float> data(t->ne[0]);
                     for (int i = 0; i < t->ne[0]; i++) {
-                        data[i] = r % 2 == 0 ? -1 - i : i;
+                        data[i] = ties ? std::min<int64_t>(i, t->ne[0]/2) : r % 2 == 0 ? -1 - i : i;
                     }
                     std::shuffle(data.begin(), data.end(), rng);
                     ggml_backend_tensor_set(t, data.data(), r * t->nb[1], t->ne[0] * sizeof(float));
@@ -4281,6 +4283,10 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {5438,  3, 1, 1}));
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {1,     1, 1, 1}, true));
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {512,   4, 1, 1}, true));
+    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {32,  513, 1, 1}, false, false, true));
+    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {1024, 10, 1, 1}, false, false, true));
+    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {5438,  3, 1, 1}, false, false, true));
+    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {151936, 1, 1, 1}, false, false, true));
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {5438,  3, 1, 1}, true));
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {100,  10, 1, 1}, false, true));
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {5438,  3, 1, 1}, false, true));

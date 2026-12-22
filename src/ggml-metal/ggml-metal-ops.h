@@ -35,6 +35,7 @@ int ggml_metal_op_encode(ggml_metal_op_t ctx, int idx);
 //
 
 // tokens per expert
+size_t ggml_metal_op_mul_mat_extra_split(const struct ggml_tensor * op, const struct ggml_metal_device_props * props);
 size_t ggml_metal_op_mul_mat_id_extra_tpe(const struct ggml_tensor * op);
 
 // id map [n_tokens, n_expert]
@@ -43,12 +44,16 @@ size_t ggml_metal_op_mul_mat_id_extra_ids(const struct ggml_tensor * op);
 // return true if we should use the FA vector kernel for this op
 bool ggml_metal_op_flash_attn_ext_use_vec(const struct ggml_tensor * op);
 
+// return true if the FA tile kernel (GPUs without simdgroup matrices) has a tile for the heads of this op
+// that fits the threadgroup memory
+bool ggml_metal_op_flash_attn_ext_tile_fits(const struct ggml_tensor * op, const struct ggml_metal_device_props * props);
+
 size_t ggml_metal_op_flash_attn_ext_extra_pad(const struct ggml_tensor * op);
 size_t ggml_metal_op_flash_attn_ext_extra_blk(const struct ggml_tensor * op);
 size_t ggml_metal_op_flash_attn_ext_extra_tmp(const struct ggml_tensor * op);
 size_t ggml_metal_op_flash_attn_ext_extra_kv_f16(const struct ggml_tensor * op);
 size_t ggml_metal_op_flash_attn_ext_extra_idx(const struct ggml_tensor * op);
-size_t ggml_metal_op_flash_attn_ext_extra_rows(const struct ggml_tensor * op);
+size_t ggml_metal_op_flash_attn_ext_extra_rows(const struct ggml_tensor * op, const struct ggml_metal_device_props * props);
 
 size_t ggml_metal_op_argmax_extra(const struct ggml_tensor * op);
 

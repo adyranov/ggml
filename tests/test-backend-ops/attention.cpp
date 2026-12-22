@@ -1669,6 +1669,26 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
 
     test_cases.emplace_back(new test_flash_attn_ext_q8_signed_values());
 
+    // K and V caches of different types (decode batches and prompt batches)
+    for (auto kv_types : std::vector<std::pair<ggml_type, ggml_type>>{
+            {GGML_TYPE_Q8_0, GGML_TYPE_F16}, {GGML_TYPE_F16, GGML_TYPE_Q8_0}, {GGML_TYPE_Q4_0, GGML_TYPE_F16},
+            {GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}, {GGML_TYPE_Q5_1, GGML_TYPE_Q8_0}}) {
+        for (int hs : {64, 128}) {
+            for (int nb : {1, 3, 33, 64}) {
+                test_cases.emplace_back(new test_flash_attn_ext(hs, hs, 8, {4, 1}, 257, nb, true, false, 0, 0, GGML_PREC_F32,
+                            kv_types.first, kv_types.second));
+            }
+        }
+    }
+
+    // F32 K/V (TTS models that keep an F32 cache): prompt batches, odd and grouped heads, a decode batch
+    for (int hs : {40, 64, 128, 256}) {
+        for (int nb : {1, 33, 128}) {
+            test_cases.emplace_back(new test_flash_attn_ext(hs, hs, 8, {4, 1}, 257, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F32, GGML_TYPE_F32));
+        }
+    }
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 16, {1, 1}, 400, 400, false, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F32, GGML_TYPE_F32));
+
     // asymmetric head_dim (hsk != hsv) with one or both sides not 64-aligned
     test_cases.emplace_back(new test_flash_attn_ext(72, 64, 4, {1, 1}, 256, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_ext(64, 72, 4, {1, 1}, 256, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
@@ -1755,6 +1775,20 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         for (ggml_type type_KV : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
             test_cases.emplace_back(new test_flash_attn_ext(128, 128, 1, {2, 1}, 512, nb, true, false, 0, 0, GGML_PREC_F32, type_KV, type_KV, {0, 2, 1, 3}, false, false, 0, 4));
         }
+    }
+
+    // F32 KV caches in the vec kernel: the heads whose baseline is NE = 1, with full and padded last KV chunks
+    for (int hs : {128, 256, 512}) {
+        for (int kv : {113, 1000, 1024}) {
+            for (int nb : {1, 4}) {
+                test_cases.emplace_back(new test_flash_attn_ext(hs, hs, 2, {2, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F32, GGML_TYPE_F32));
+            }
+        }
+    }
+    // and in the tile kernel: prompts whose length is not a multiple of the KV tile
+    for (int nb : {47, 131}) {
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {2, 1}, nb, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F32, GGML_TYPE_F32, {0, 2, 1, 3}));
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {2, 1}, nb, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F32, GGML_TYPE_F32, {0, 1, 2, 3}));
     }
 
     // q4_0 and q8_0 KV in the tile kernel: 256 at 32 Q columns per block (nbatch_K 64), and large heads under the 64 column cap

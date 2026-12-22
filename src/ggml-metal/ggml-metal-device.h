@@ -56,6 +56,7 @@ struct ggml_metal_pipeline_with_params {
 
     bool c4;
     bool cnt;
+    bool ksplit;
 };
 
 int ggml_metal_pipeline_max_theads_per_threadgroup(struct ggml_metal_pipeline_with_params pipeline);
@@ -159,6 +160,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id
 size_t ggml_metal_gemm_sm_smem(const struct ggml_tensor * op, bool id, int tile);
 
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gemm_sm           (ggml_metal_library_t lib, const struct ggml_tensor * op, int tile);
+struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gemm_sm_reduce    (ggml_metal_library_t lib);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gemm_sm_id        (ggml_metal_library_t lib, const struct ggml_tensor * op, int tile);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id         (ggml_metal_library_t lib, const struct ggml_tensor * op);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id_glu     (ggml_metal_library_t lib, const struct ggml_tensor * op);
@@ -212,7 +214,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_att
 
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_kv_f16(
         ggml_metal_library_t lib,
-        const struct ggml_tensor * op);
+        enum ggml_type type);
 
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_blk(
         ggml_metal_library_t lib,
