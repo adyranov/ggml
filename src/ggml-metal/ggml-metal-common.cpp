@@ -381,7 +381,7 @@ struct node_info {
     }
 };
 
-static std::vector<int> ggml_metal_graph_optimize_reorder(const std::vector<node_info> & nodes) {
+static std::vector<int> ggml_metal_graph_optimize_reorder(const std::vector<node_info> & nodes, int n_forward) {
     // helper to add node src and dst ranges
     const auto & h_add = [](ggml_mem_ranges_t mrs, const node_info & node) {
         // only external sources matter: sources produced by the fused group are internal
@@ -521,9 +521,7 @@ static std::vector<int> ggml_metal_graph_optimize_reorder(const std::vector<node
             h_add(mrs1, node0);
 
             // that many nodes forward to search for a concurrent node
-            constexpr int N_FORWARD = 64;
-
-            for (int i1 = i0 + 1; i1 < i0 + N_FORWARD && i1 < n; i1++) {
+            for (int i1 = i0 + 1; i1 < i0 + n_forward && i1 < n; i1++) {
                 if (used[i1]) {
                     continue;
                 }
@@ -639,7 +637,7 @@ static void ggml_metal_graph_hoist_rope_set_rows(ggml_cgraph * gf) {
     }
 }
 
-void ggml_graph_optimize(ggml_cgraph * gf) {
+void ggml_graph_optimize(ggml_cgraph * gf, int n_forward) {
     ggml_metal_graph_hoist_rope_set_rows(gf);
 
     const int n = gf->n_nodes;
@@ -674,7 +672,7 @@ void ggml_graph_optimize(ggml_cgraph * gf) {
 
 #if 1
     // reorder to improve concurrency
-    const auto order = ggml_metal_graph_optimize_reorder(nodes);
+    const auto order = ggml_metal_graph_optimize_reorder(nodes, n_forward);
 #else
     std::vector<int> order(nodes.size());
     for (size_t i = 0; i < nodes.size(); i++) {

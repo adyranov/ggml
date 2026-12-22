@@ -5039,6 +5039,68 @@ struct test_rel_bias : public test_case {
 // columns, or SET_ROWS of the windows of n_slots rollback slots), SSM_CONV, the optional input-dependent taps of H heads,
 // the residual ADD and SCALE, and an optional residual add after it. with in_place, past is read from the state cell it
 // is stored to, as when the recurrent states are read in place from the cache
+// gated causal short conv (lfm2): the conv input is b*x and the output c times the conv, b, c and x chunks of one projection
+struct test_short_conv_gated : public test_case {
+    const int64_t C, Ts, S, K;
+    const bool    in_place;
+
+    std::vector<ggml_tensor *> verify;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "SHORT_CONV_GATED";
+    }
+
+    bool run_whole_graph() override { return true; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
+
+    std::string vars() override {
+        return VARS_TO_STR5(C, Ts, S, K, in_place);
+    }
+
+    test_short_conv_gated(int64_t C = 1024, int64_t Ts = 1, int64_t S = 1, int64_t K = 3, bool in_place = false)
+        : C(C), Ts(Ts), S(S), K(K), in_place(in_place) {}
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op == GGML_OP_NONE && t->view_src == NULL) {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        verify.clear();
+        const int64_t K1 = K - 1;
+
+        ggml_tensor * bcx  = ggml_scale(ctx, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 3*C, Ts, S), 0.5f);
+        ggml_tensor * hist = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K1, C, S);
+        ggml_tensor * w    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, C);
+        ggml_tensor * state = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K1*C, S);
+        ggml_set_name(state, "state");
+
+        ggml_tensor * b = ggml_view_3d(ctx, bcx, C, Ts, S, bcx->nb[1], bcx->nb[2], 0);
+        ggml_tensor * c = ggml_view_3d(ctx, bcx, C, Ts, S, bcx->nb[1], bcx->nb[2], C*sizeof(float));
+        ggml_tensor * x = ggml_view_3d(ctx, bcx, C, Ts, S, bcx->nb[1], bcx->nb[2], 2*C*sizeof(float));
+
+        ggml_tensor * past = in_place ? ggml_reshape_3d(ctx, state, K1, C, S) : hist;
+
+        ggml_tensor * bx = ggml_concat(ctx, past, ggml_transpose(ctx, ggml_mul(ctx, b, x)), 0);
+
+        ggml_tensor * tail = ggml_view_3d(ctx, bx, K1, C, S, bx->nb[1], bx->nb[2], Ts*sizeof(float));
+        ggml_tensor * st   = ggml_cpy(ctx, tail, state);
+        if (gf) {
+            ggml_build_forward_expand(gf, st);
+        }
+        verify.push_back(st);
+
+        ggml_tensor * out = ggml_mul(ctx, c, ggml_ssm_conv(ctx, bx, w));
+        ggml_set_name(out, "out");
+        verify.push_back(out);
+        return out;
+    }
+};
+
 struct test_short_conv : public test_case {
     const int64_t C, Ts, S, H, n_slots;
     const bool    res;
@@ -7904,6 +7966,40 @@ struct test_mul_mat_id_shared : public test_case {
 
     void initialize_tensors(ggml_context * ctx) override {
         init_mul_mat_id_tensors(ctx, 8, skip);
+    }
+};
+
+// MoE gate and up projections with per-expert biases and the clamped swiglu (gpt-oss)
+struct test_mul_mat_id_glu_bias : public test_case {
+    const ggml_type type;
+    const int64_t n;
+
+    test_mul_mat_id_glu_bias(ggml_type type, int64_t n) : type(type), n(n) {}
+
+    std::string vars() override { return VARS_TO_STR2(type, n); }
+    std::string op_desc(ggml_tensor *) override { return "MUL_MAT_ID_GLU_BIAS"; }
+    bool run_whole_graph() override { return true; }
+    double max_nmse_err() override { return 5e-4; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t n_embd = 512, n_ff = 256, n_expert = 8, n_used = 4;
+
+        ggml_tensor * input = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, 1, n);
+        ggml_tensor * ids   = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n);
+        ggml_set_name(ids, "ids");
+        ggml_tensor * gate   = ggml_new_tensor_3d(ctx, type, n_embd, n_ff, n_expert);
+        ggml_tensor * up     = ggml_new_tensor_3d(ctx, type, n_embd, n_ff, n_expert);
+        ggml_tensor * bias_g = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_ff, n_expert);
+        ggml_tensor * bias_u = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_ff, n_expert);
+
+        ggml_tensor * g = ggml_add_id(ctx, ggml_mul_mat_id(ctx, gate, input, ids), bias_g, ids);
+        ggml_tensor * u = ggml_add_id(ctx, ggml_mul_mat_id(ctx, up,   input, ids), bias_u, ids);
+
+        return ggml_swiglu_oai(ctx, g, u, 1.702f, 7.0f);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        init_mul_mat_id_tensors(ctx, 8);
     }
 };
 
@@ -13349,6 +13445,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
     }
+    for (bool in_place : { false, true }) {
+        for (int64_t Ts : { 1, 3, 9 }) {
+            for (int64_t S : { 1, 2 }) {
+                test_cases.emplace_back(new test_short_conv_gated(1024, Ts, S, 3, in_place));
+            }
+        }
+    }
+    test_cases.emplace_back(new test_short_conv_gated(256, 2, 1, 4));
     for (int64_t K : { 2, 3, 8 }) {
         test_cases.emplace_back(new test_short_conv(256, 5, 2, 4, 0, true, K));
         test_cases.emplace_back(new test_short_conv(256, 3, 1, 0, 6, false, K));
@@ -15695,6 +15799,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         for (int64_t n : { 1, 2, 3, 4, 8, 9 }) {
             test_cases.emplace_back(new test_mul_mat_id_shared(type, n));
             test_cases.emplace_back(new test_mul_mat_id_shared(type, n, true));
+        }
+    }
+
+    for (ggml_type type : { GGML_TYPE_MXFP4, GGML_TYPE_Q4_0 }) {
+        for (int64_t n : { 1, 2, 5 }) {
+            test_cases.emplace_back(new test_mul_mat_id_glu_bias(type, n));
         }
     }
 

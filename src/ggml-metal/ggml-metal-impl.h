@@ -142,6 +142,7 @@
 #define FC_MUL_MV_MMA                  2300
 #define FC_TOP_K_MASK                  2400
 #define FC_GROUP_NORM                  2500
+#define FC_TOP_K_ROWS                  2600
 
 // op-specific constants
 #define OP_FLASH_ATTN_EXT_NQPSG 8
@@ -675,8 +676,14 @@ typedef struct {
 } ggml_metal_kargs_mul_mv_id;
 
 typedef struct {
-    int32_t nr_tg; // dst rows each threadgroup computes
-    int32_t op;    // 0: swiglu, 1: geglu
+    int32_t  nr_tg; // dst rows each threadgroup computes
+    int32_t  op;    // 0: swiglu, 1: geglu, 2: swiglu_oai
+    float    alpha; // swiglu_oai
+    float    limit; // swiglu_oai
+    int32_t  bias;  // whether the per-expert biases are added before the GLU
+    uint64_t nbbg;  // expert stride of the gate bias
+    uint64_t nbbu;  // expert stride of the up bias
+    int32_t  dense; // plain MUL_MAT weights: no ids, matrix 0
 } ggml_metal_kargs_mul_mv_id_glu;
 
 // NORM
@@ -1097,6 +1104,7 @@ typedef struct {
     int32_t  has_res;
     int32_t  n_heads; // input-dependent taps: K per head and token, 0 for none
     uint64_t dyn_nb1; // token
+    uint64_t bcx_nb1; // gated conv: token row of the in-projection, the chunks b, c and x of C floats each
 } ggml_metal_kargs_short_conv;
 
 typedef struct {
@@ -1513,6 +1521,36 @@ typedef struct {
 } ggml_metal_kargs_top_k_mask;
 
 typedef struct {
+    int32_t  n_kv;
+    int32_t  n_group;
+    int32_t  n_top;
+    int32_t  n_pick;
+    int32_t  n_blk;
+    int32_t  n_extra;
+    int32_t  n_res;
+    int32_t  ne1;     // rows of top_k
+    int32_t  n_grp1;  // groups of n_group rows
+    int32_t  n_sort;  // sorted entries per threadgroup, a power of two
+    uint64_t nb1;
+    uint64_t nb2;
+    uint64_t nb3;
+    uint64_t nbk0;
+    uint64_t nbk1;
+    uint64_t nbk2;
+    uint64_t nbk3;
+    uint64_t nbs0;
+    uint64_t nbs1;
+    uint64_t nbs2;
+    uint64_t nbs3;
+    uint64_t nbb0;
+    uint64_t nbb1;
+    uint64_t nbe0;
+    uint64_t nbe1;
+    uint64_t nbe2;
+    uint64_t nbe3;
+} ggml_metal_kargs_top_k_rows;
+
+typedef struct {
     int32_t  n_tokens;
     int32_t  n_iter;
     uint64_t nb_m0;
@@ -1555,6 +1593,9 @@ typedef struct {
     uint64_t nb_d0;
     uint64_t nb_d1;
     uint64_t nb_d2;
+    int32_t  gated;    // post = gate_out*sigmoid(gate_in*post)
+    float    gate_in;
+    float    gate_out;
 } ggml_metal_kargs_dsv4_hc_post;
 
 typedef struct {

@@ -842,6 +842,9 @@ kernel void kernel_dsv4_hc_post_nocomb_f32(
     float post_lane = 0.0f;
     if (tiisg < hc) {
         post_lane = *(device const float *) (post + tiisg*args.nb_p0 + it*args.nb_p1);
+        if (args.gated) {
+            post_lane = args.gate_out/(1.0f + exp(-args.gate_in*post_lane));
+        }
     }
 
     float post_reg[hc];
@@ -880,6 +883,9 @@ kernel void kernel_dsv4_hc_post_f32(
     float coeff_lane = 0.0f;
     if (tiisg < hc) {
         coeff_lane = *(device const float *) (post + tiisg*args.nb_p0 + it*args.nb_p1);
+        if (args.gated) {
+            coeff_lane = args.gate_out/(1.0f + exp(-args.gate_in*coeff_lane));
+        }
     } else if (tiisg < hc + hc*hc) {
         const ushort idx  = tiisg - hc;
         const ushort idst = idx & 3;
@@ -1020,6 +1026,208 @@ typedef decltype(kernel_top_k_mask<float>) kernel_top_k_mask_f_t;
 
 template [[host_name("kernel_top_k_mask_f16")]] kernel kernel_top_k_mask_h_t kernel_top_k_mask<half>;
 template [[host_name("kernel_top_k_mask_f32")]] kernel kernel_top_k_mask_f_t kernel_top_k_mask<float>;
+
+constant bool FC_top_k_rows_has_score  [[function_constant(FC_TOP_K_ROWS + 0)]];
+constant bool FC_top_k_rows_has_blocks [[function_constant(FC_TOP_K_ROWS + 1)]];
+constant bool FC_top_k_rows_has_extra  [[function_constant(FC_TOP_K_ROWS + 2)]];
+constant bool FC_top_k_rows_grouped    [[function_constant(FC_TOP_K_ROWS + 3)]];
+
+// the I32 result is the list of cells, the F16/F32 result the mask over the list
+template <typename T> struct top_k_rows_out {
+    enum { is_list = 0 };
+    static void put(device char * row, int e, int32_t c, bool keep) { ((device T *) row)[e] = keep ? T(0.0f) : T(-INFINITY); }
+};
+
+template <> struct top_k_rows_out<int32_t> {
+    enum { is_list = 1 };
+    static void put(device char * row, int e, int32_t c, bool keep) { ((device int32_t *) row)[e] = c; }
+};
+
+static inline void top_k_rows_sort(threadgroup uint * keys, int n, int tiitg, int ntg) {
+    for (int k = 2; k <= n; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            for (int i = tiitg; i < n; i += ntg) {
+                const int l = i ^ j;
+                if (l > i) {
+                    const uint a = keys[i];
+                    const uint b = keys[l];
+                    if ((a > b) == ((i & k) == 0)) {
+                        keys[i] = b;
+                        keys[l] = a;
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+}
+
+// ungrouped: one threadgroup per row, the picks sorted so that the list is in pick order
+// grouped: one threadgroup per group of n_group rows; the live picks of all rows of the group are sorted as
+// (pick << 5 | row), each distinct pick is listed once with the rows that see it, then the extra cells of each row
+template <typename T>
+kernel void kernel_top_k_rows(
+        constant ggml_metal_kargs_top_k_rows & args,
+        device const char * top_k,
+        device const char * score,
+        device const char * blocks,
+        device const char * extra,
+        device       char * dst,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        uint3   tpitg[[thread_position_in_threadgroup]],
+        uint3 ntg_max[[threads_per_threadgroup]]) {
+    using out = top_k_rows_out<T>;
+
+    const int i2 = tgpig.y;
+    const int i3 = tgpig.z;
+
+    const int tiitg = tpitg.x;
+    const int ntg   = ntg_max.x;
+
+    const int n_sort = args.n_sort;
+    const int nb     = FC_top_k_rows_has_blocks ? args.n_blk : 1;
+
+    threadgroup uint * keys = (threadgroup uint *) shmem;
+    threadgroup int  * scan = (threadgroup int  *) (keys + n_sort);
+
+    auto live = [&](int32_t p, int i1) {
+        if (p < 0 || p >= args.n_pick) {
+            return false;
+        }
+        return !FC_top_k_rows_has_score || *(device const float *) (score + p*args.nbs0 + i1*args.nbs1 + i2*args.nbs2 + i3*args.nbs3) > -INFINITY;
+    };
+    auto cell = [&](int32_t p, int b) {
+        return FC_top_k_rows_has_blocks ? *(device const int32_t *) (blocks + b*args.nbb0 + p*args.nbb1) : p;
+    };
+
+    if (!FC_top_k_rows_grouped) {
+        const int i1 = tgpig.x;
+
+        device const char * top_k_row = top_k + i1*args.nbk1 + i2*args.nbk2 + i3*args.nbk3;
+        device       char * dst_row   = dst   + i1*args.nb1  + i2*args.nb2  + i3*args.nb3;
+
+        // signed order as unsigned keys
+        for (int i = tiitg; i < n_sort; i += ntg) {
+            keys[i] = i < args.n_top ? (as_type<uint>(*(device const int32_t *) (top_k_row + i*args.nbk0)) ^ 0x80000000u) : 0xFFFFFFFFu;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        top_k_rows_sort(keys, n_sort, tiitg, ntg);
+
+        const int n_list = args.n_top*nb;
+
+        for (int e = tiitg; e < args.n_res; e += ntg) {
+            int32_t c = -1;
+            if (e < n_list) {
+                const int32_t p = as_type<int32_t>(keys[e/nb] ^ 0x80000000u);
+                if (live(p, i1)) {
+                    c = cell(p, e % nb);
+                }
+            } else if (FC_top_k_rows_has_extra && e < n_list + args.n_extra) {
+                c = *(device const int32_t *) (extra + (e - n_list)*args.nbe0 + i1*args.nbe1 + i2*args.nbe2 + i3*args.nbe3);
+            }
+            c = c >= 0 && c < args.n_kv ? c : -1;
+            out::put(dst_row, e, c, c >= 0);
+        }
+        return;
+    }
+
+    const int g     = tgpig.x;
+    const int n_ent = args.n_group*args.n_top;
+
+    for (int i = tiitg; i < n_sort; i += ntg) {
+        uint key = 0xFFFFFFFFu;
+        if (i < n_ent) {
+            const int j  = i / args.n_top;
+            const int i1 = g*args.n_group + j;
+            if (i1 < args.ne1) {
+                const int32_t p = *(device const int32_t *) (top_k + (i % args.n_top)*args.nbk0 + i1*args.nbk1 + i2*args.nbk2 + i3*args.nbk3);
+                if (live(p, i1)) {
+                    key = ((uint) p << 5) | (uint) j;
+                }
+            }
+        }
+        keys[i] = key;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    top_k_rows_sort(keys, n_sort, tiitg, ntg);
+
+    auto emit = [&](int e, int32_t c, uint rows) {
+        c = c >= 0 && c < args.n_kv ? c : -1;
+        if (out::is_list) {
+            out::put(dst + g*args.nb1 + i2*args.nb2 + i3*args.nb3, e, c, false);
+            return;
+        }
+        for (int j = 0; j < args.n_group; ++j) {
+            out::put(dst + (g*args.n_group + j)*args.nb1 + i2*args.nb2 + i3*args.nb3, e, c, c >= 0 && ((rows >> j) & 1));
+        }
+    };
+
+    // the first entry of each distinct pick is its head; heads are counted per chunk, then ranked
+    const int cs = n_sort / ntg;
+    const int i0 = tiitg*cs;
+
+    auto is_head = [&](int i) {
+        return keys[i] != 0xFFFFFFFFu && (i == 0 || (keys[i - 1] >> 5) != (keys[i] >> 5));
+    };
+
+    int cnt = 0;
+    for (int i = i0; i < i0 + cs; ++i) {
+        cnt += is_head(i) ? 1 : 0;
+    }
+    scan[tiitg] = cnt;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tiitg == 0) {
+        int sum = 0;
+        for (int t = 0; t < ntg; ++t) {
+            const int v = scan[t];
+            scan[t] = sum;
+            sum += v;
+        }
+        scan[ntg] = sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    int r = scan[tiitg];
+    for (int i = i0; i < i0 + cs; ++i) {
+        if (!is_head(i)) {
+            continue;
+        }
+        const uint p = keys[i] >> 5;
+        uint rows = 0;
+        for (int m = i; m < n_sort && keys[m] != 0xFFFFFFFFu && (keys[m] >> 5) == p; ++m) {
+            rows |= 1u << (keys[m] & 31);
+        }
+        for (int b = 0; b < nb; ++b) {
+            emit(r*nb + b, cell((int32_t) p, b), rows);
+        }
+        r++;
+    }
+
+    const int e0 = scan[ntg]*nb;
+    const int ne = args.n_group*args.n_extra;
+
+    if (FC_top_k_rows_has_extra) {
+        for (int idx = tiitg; idx < ne; idx += ntg) {
+            const int j  = idx / args.n_extra;
+            const int i1 = g*args.n_group + j;
+            const int32_t c = i1 < args.ne1 ? *(device const int32_t *) (extra + (idx % args.n_extra)*args.nbe0 + i1*args.nbe1 + i2*args.nbe2 + i3*args.nbe3) : -1;
+            emit(e0 + idx, c, 1u << j);
+        }
+    }
+    for (int e = e0 + (FC_top_k_rows_has_extra ? ne : 0) + tiitg; e < args.n_res; e += ntg) {
+        emit(e, -1, 0);
+    }
+}
+
+typedef decltype(kernel_top_k_rows<int32_t>) kernel_top_k_rows_t;
+
+template [[host_name("kernel_top_k_rows_i32")]] kernel kernel_top_k_rows_t kernel_top_k_rows<int32_t>;
+template [[host_name("kernel_top_k_rows_f16")]] kernel kernel_top_k_rows_t kernel_top_k_rows<half>;
+template [[host_name("kernel_top_k_rows_f32")]] kernel kernel_top_k_rows_t kernel_top_k_rows<float>;
 
 // one thread per row j with its K weights in registers, REL_BIAS_COLS columns per threadgroup row
 kernel void kernel_rel_bias_f32(

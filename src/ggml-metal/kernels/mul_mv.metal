@@ -1748,6 +1748,19 @@ kernel void kernel_mul_mv_q4_K_f32(
     kernel_mul_mv_q4_K_f32_impl<N_R0_Q4_K, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, nullptr, tgpig, tiisg, sgitg);
 }
 
+[[host_name("kernel_mul_mv_q4_K_f32_r1")]]
+kernel void kernel_mul_mv_q4_K_f32_r1(
+        constant ggml_metal_kargs_mul_mv & args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+
+    kernel_mul_mv_q4_K_f32_impl<1, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, nullptr, tgpig, tiisg, sgitg);
+}
+
 template<int nr0, typename args_t>
 void kernel_mul_mv_q5_K_f32_impl(
         args_t args,
@@ -3767,6 +3780,8 @@ kernel void kernel_mul_mv_id_glu(
         device       char * dstu,
         device       char * dst,
         device const char * ids,
+        device const char * biasg,
+        device const char * biasu,
         threadgroup  char * shmem [[threadgroup(0)]],
         uint3  tgpig[[threadgroup_position_in_grid]],
         ushort tiitg[[thread_index_in_threadgroup]],
@@ -3778,7 +3793,7 @@ kernel void kernel_mul_mv_id_glu(
 
     tgpig.z = 0;
 
-    const int32_t i02 = ((device const int32_t *) (ids + iid1*args.nbi1))[idx];
+    const int32_t i02 = args_glu.dense ? 0 : ((device const int32_t *) (ids + iid1*args.nbi1))[idx];
 
     const int64_t i11 = idx % args.ne11;
     const int64_t i12 = iid1;
@@ -3835,9 +3850,25 @@ kernel void kernel_mul_mv_id_glu(
     device const float * g = (device const float *) (dstg + offs);
     device const float * u = (device const float *) (dstu + offs);
 
+    device const float * bg = (device const float *) (biasg + i02*args_glu.nbbg);
+    device const float * bu = (device const float *) (biasu + i02*args_glu.nbbu);
+
     for (int i0 = r0 + tiitg; i0 < r1; i0 += nth) {
-        const float x0 = g[i0];
-        const float x1 = u[i0];
+        float x0 = g[i0];
+        float x1 = u[i0];
+
+        if (args_glu.bias) {
+            x0 += bg[i0];
+            x1 += bu[i0];
+        }
+
+        if (args_glu.op == 2) {
+            x0 = min(x0, args_glu.limit);
+            x1 = max(min(x1, args_glu.limit), -args_glu.limit);
+
+            dst_f32[i0] = x0 / (1.0f + exp(-x0 * args_glu.alpha)) * (1.0f + x1);
+            continue;
+        }
 
         float y;
         if (args_glu.op == 1) {
@@ -3888,6 +3919,7 @@ template [[host_name("kernel_mul_mv_id_nvfp4_f32")]]   kernel kernel_mul_mv_id_t
 template [[host_name("kernel_mul_mv_id_q2_K_f32")]]    kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_q2_K_f32_impl   <N_R0_Q2_K>>>;
 template [[host_name("kernel_mul_mv_id_q3_K_f32")]]    kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_q3_K_f32_impl   <N_R0_Q3_K>>>;
 template [[host_name("kernel_mul_mv_id_q4_K_f32")]]    kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_q4_K_f32_impl   <N_R0_Q4_K>>>;
+template [[host_name("kernel_mul_mv_id_q4_K_f32_r1")]] kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_q4_K_f32_impl   <1>>>;
 template [[host_name("kernel_mul_mv_id_q5_K_f32")]]    kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_q5_K_f32_impl   <N_R0_Q5_K>>>;
 template [[host_name("kernel_mul_mv_id_q5_K_f32_r2")]] kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_q5_K_f32_impl   <N_R0_Q5_K_AMD>>>;
 template [[host_name("kernel_mul_mv_id_q6_K_f32")]]    kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_q6_K_f32_impl   <N_R0_Q6_K>>>;
@@ -3913,6 +3945,7 @@ template [[host_name("kernel_mul_mv_id_glu_nvfp4_f32")]]   kernel kernel_mul_mv_
 template [[host_name("kernel_mul_mv_id_glu_q2_K_f32")]]    kernel kernel_mul_mv_id_glu_t kernel_mul_mv_id_glu<mmv_fn<kernel_mul_mv_q2_K_f32_impl   <N_R0_Q2_K>>>;
 template [[host_name("kernel_mul_mv_id_glu_q3_K_f32")]]    kernel kernel_mul_mv_id_glu_t kernel_mul_mv_id_glu<mmv_fn<kernel_mul_mv_q3_K_f32_impl   <N_R0_Q3_K>>>;
 template [[host_name("kernel_mul_mv_id_glu_q4_K_f32")]]    kernel kernel_mul_mv_id_glu_t kernel_mul_mv_id_glu<mmv_fn<kernel_mul_mv_q4_K_f32_impl   <N_R0_Q4_K>>>;
+template [[host_name("kernel_mul_mv_id_glu_q4_K_f32_r1")]] kernel kernel_mul_mv_id_glu_t kernel_mul_mv_id_glu<mmv_fn<kernel_mul_mv_q4_K_f32_impl   <1>>>;
 template [[host_name("kernel_mul_mv_id_glu_q5_K_f32")]]    kernel kernel_mul_mv_id_glu_t kernel_mul_mv_id_glu<mmv_fn<kernel_mul_mv_q5_K_f32_impl   <N_R0_Q5_K>>>;
 template [[host_name("kernel_mul_mv_id_glu_q5_K_f32_r2")]] kernel kernel_mul_mv_id_glu_t kernel_mul_mv_id_glu<mmv_fn<kernel_mul_mv_q5_K_f32_impl   <N_R0_Q5_K_AMD>>>;
 template [[host_name("kernel_mul_mv_id_glu_q6_K_f32")]]    kernel kernel_mul_mv_id_glu_t kernel_mul_mv_id_glu<mmv_fn<kernel_mul_mv_q6_K_f32_impl   <N_R0_Q6_K>>>;

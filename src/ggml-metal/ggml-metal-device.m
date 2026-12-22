@@ -931,6 +931,11 @@ struct ggml_metal_device {
     // shared buffer for small copies to and from private buffers, created on first use
     NSLock * staging_lock;
     id<MTLBuffer> staging;
+
+    // ring of shared memory for small uploads that do not wait for their blit, and the last of those blits
+    id<MTLBuffer> upload;
+    size_t upload_offs;
+    id<MTLCommandBuffer> upload_last;
 };
 
 //
@@ -1427,6 +1432,10 @@ void ggml_metal_device_free(ggml_metal_device_t dev) {
 
         [dev->staging release];
         dev->staging = nil;
+        [dev->upload release];
+        dev->upload = nil;
+        [dev->upload_last release];
+        dev->upload_last = nil;
         [dev->staging_lock release];
         dev->staging_lock = nil;
 
@@ -2106,6 +2115,27 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 ggml_is_contiguous_rows(op->src[1]) &&
                 ggml_is_contiguous_rows(op->src[2]) &&
                 (op->src[3] == NULL || ggml_is_contiguous_rows(op->src[3]));
+        case GGML_OP_CUSTOM:
+            {
+                // internal op: the top-k row lists of qwen4exp QSA, sorted in one threadgroup of at most 4096 entries
+                const char * id = ggml_internal_op_id(op);
+                if (id == NULL || strcmp(id, "ggml_internal_top_k_rows") != 0) {
+                    return false;
+                }
+                const struct ggml_tensor * top_k  = op->src[0];
+                const struct ggml_tensor * score  = op->src[1];
+                const struct ggml_tensor * blocks = op->src[2];
+                const struct ggml_tensor * extra  = op->src[3];
+                const int32_t n_group = ggml_get_op_params_i32(op, GGML_INTERNAL_OP_PARAMS + 1);
+                return (op->type == GGML_TYPE_I32 || op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32) &&
+                    op->nb[0] == ggml_type_size(op->type) &&
+                    top_k && top_k->type == GGML_TYPE_I32 &&
+                    (!score  || score->type  == GGML_TYPE_F32) &&
+                    (!blocks || blocks->type == GGML_TYPE_I32) &&
+                    (!extra  || extra->type  == GGML_TYPE_I32) &&
+                    n_group >= 1 && n_group <= 32 &&
+                    (n_group > 1 ? n_group*top_k->ne[0] : top_k->ne[0]) <= 4096;
+            }
         case GGML_OP_TOP_K_MASK:
             return (op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32) &&
                 op->src[0]->type == op->type &&
@@ -2592,10 +2622,43 @@ void ggml_metal_buffer_memset_tensor(ggml_metal_buffer_t buf, struct ggml_tensor
 // copies up to this size go through the device staging buffer: wrapping the host memory instead pins it, and
 // creating a buffer per call costs milliseconds on discrete GPUs (e.g. a hidden-state row per speculative step)
 #define GGML_METAL_STAGING_SIZE (64u << 10)
+#define GGML_METAL_UPLOAD_SIZE  (64*GGML_METAL_STAGING_SIZE)
 
 // blit between the staging buffer and a private buffer; to_staging selects the direction
 static void ggml_metal_buffer_staged_copy(ggml_metal_buffer_t buf, struct ggml_metal_buffer_id bid, void * host, size_t size, bool to_staging) {
     ggml_metal_device_t dev = buf->dev;
+
+    // an upload does not wait: the queue runs its command buffers in order and the buffers track hazards, so
+    // later work sees the data. a region of the ring is written again only after the blits that read it have run
+    if (!to_staging) {
+        [dev->staging_lock lock];
+
+        if (dev->upload == nil) {
+            dev->upload = [dev->mtl_device newBufferWithLength:GGML_METAL_UPLOAD_SIZE options:MTLResourceStorageModeShared];
+            GGML_ASSERT(dev->upload);
+        }
+
+        if (dev->upload_offs + size > GGML_METAL_UPLOAD_SIZE) {
+            [dev->upload_last waitUntilCompleted];
+            dev->upload_offs = 0;
+        }
+
+        memcpy((char *) [dev->upload contents] + dev->upload_offs, host, size);
+
+        // retained references: the destination may be freed before the blit has run
+        id<MTLCommandBuffer> cmd_buf = [dev->mtl_queue commandBuffer];
+        id<MTLBlitCommandEncoder> encoder = [cmd_buf blitCommandEncoder];
+        [encoder copyFromBuffer:dev->upload sourceOffset:dev->upload_offs toBuffer:bid.metal destinationOffset:bid.offs size:size];
+        [encoder endEncoding];
+        [cmd_buf commit];
+
+        [dev->upload_last release];
+        dev->upload_last = [cmd_buf retain];
+        dev->upload_offs = GGML_PAD(dev->upload_offs + size, 256);
+
+        [dev->staging_lock unlock];
+        return;
+    }
 
     [dev->staging_lock lock];
 
