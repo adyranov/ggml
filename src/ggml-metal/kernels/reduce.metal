@@ -74,13 +74,26 @@ kernel void kernel_sum_rows_impl(
         shmem_t[tiisg] = 0.0f;
     }
 
-    device const T0 * src_row = (device const T0 *) (src0 + i1*args.nb01 + i2*args.nb02 + i3*args.nb03);
-    device       T  * dst_row = (device       T  *) (dst  + i1*args.nb1  + i2*args.nb2  + i3*args.nb3);
+    // row (i1, i2, i3): its source elements are nb00 bytes apart
+    device const char * x       = src0 + i1*args.nb01 + i2*args.nb02 + i3*args.nb03;
+    device       T    * dst_row = (device T *) (dst + i1*args.nb1 + i2*args.nb2 + i3*args.nb3);
 
     T0 sumf = T0(0.0f);
 
-    for (int64_t i0 = tpitg.x; i0 < args.ne00; i0 += ntg.x) {
-        sumf += src_row[i0];
+    // The scalar (T0 == float) variant byte-strides by nb00 so a transposed
+    // (non-contiguous) src0 is summed directly — this lets sum_rows replace the
+    // ggml_cont(ggml_transpose(...)) "sum_cols" pattern. The float4 variant is
+    // host-gated to contiguous src0 only (it cannot vec4-load nb00-apart elements),
+    // so it keeps packed float4 indexing. Both branches resolve at compile time.
+    if (is_same<float4, T0>::value) {
+        device const T0 * src_row = (device const T0 *) x;
+        for (int64_t i0 = tpitg.x; i0 < args.ne00; i0 += ntg.x) {
+            sumf += src_row[i0];
+        }
+    } else {
+        for (int64_t i0 = tpitg.x; i0 < args.ne00; i0 += ntg.x) {
+            sumf += *((device const T0 *)(x + i0*args.nb00));
+        }
     }
 
     sumf = simd_sum(sumf);
@@ -132,13 +145,14 @@ kernel void kernel_sum_rows_short_f32_f32(
     const int64_t i2 = ir/args.ne01;
     const int64_t i1 = ir%args.ne01;
 
-    device const float * src_row = (device const float *) (src0 + i1*args.nb01 + i2*args.nb02 + i3*args.nb03);
+    device const char  * src_row = src0 + i1*args.nb01 + i2*args.nb02 + i3*args.nb03;
     device       float * dst_row = (device       float *) (dst  + i1*args.nb1  + i2*args.nb2  + i3*args.nb3);
 
     float sumf = 0.0f;
 
+    // byte-strided by nb00: SUM_ROWS accepts a transposed (non-contiguous) src0
     for (int64_t i0 = 0; i0 < args.ne00; ++i0) {
-        sumf += src_row[i0];
+        sumf += *((device const float *)(src_row + i0*args.nb00));
     }
 
     dst_row[0] = FC_sum_rows_op == OP_SUM_ROWS_NUM_MEAN ? sumf/args.ne00 : sumf;
@@ -178,7 +192,8 @@ kernel void kernel_cumsum_blk(
 
     float s = simd_prefix_inclusive_sum(v);
 
-    if (tiisg == N_SIMDWIDTH - 1) {
+    // a row shorter than the SIMD width runs a partial simdgroup, whose last lane holds the total
+    if (tiisg == min((int) ntg.x, N_SIMDWIDTH) - 1) {
         shmem_f32[sgitg] = s;
     }
 

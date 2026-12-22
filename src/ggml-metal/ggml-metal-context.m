@@ -140,6 +140,10 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
         res->d_queue = dispatch_queue_create("ggml-metal", DISPATCH_QUEUE_CONCURRENT);
 
         res->use_concurrency = getenv("GGML_METAL_CONCURRENCY_DISABLE") == nil;
+        if (res->use_concurrency && !props_dev->has_unified_memory) {
+            GGML_LOG_WARN("%s: disabling concurrent dispatch on non-UMA device\n", __func__);
+            res->use_concurrency = false;
+        }
 
         {
             const char * val = getenv("GGML_METAL_GRAPH_DEBUG");
@@ -395,8 +399,15 @@ void ggml_metal_get_tensor_async(ggml_metal_t ctx, const struct ggml_tensor * te
     ggml_metal_reap_completed(ctx);
     @autoreleasepool {
         id<MTLDevice> device = ggml_metal_device_get_obj(ctx->dev);
-        id<MTLBuffer> buf_dst = [device newBufferWithBytesNoCopy:data
-                                                          length:size
+
+        // a no-copy buffer must start on a page boundary: wrap the whole pages around data,
+        // which moves by a non-page multiple when the outputs of several ubatches are read back
+        const uintptr_t size_page = (uintptr_t) sysconf(_SC_PAGESIZE);
+        const uintptr_t beg = (uintptr_t) data & ~(size_page - 1);
+        const uintptr_t end = ((uintptr_t) data + size + size_page - 1) & ~(size_page - 1);
+
+        id<MTLBuffer> buf_dst = [device newBufferWithBytesNoCopy:(void *) beg
+                                                          length:end - beg
                                                          options:MTLResourceStorageModeShared
                                                      deallocator:nil];
 
@@ -418,7 +429,7 @@ void ggml_metal_get_tensor_async(ggml_metal_t ctx, const struct ggml_tensor * te
         [encoder copyFromBuffer:bid_src.metal
                    sourceOffset:bid_src.offs
                        toBuffer:buf_dst
-              destinationOffset:0
+              destinationOffset:(uintptr_t) data - beg
                            size:size];
 
         [encoder endEncoding];

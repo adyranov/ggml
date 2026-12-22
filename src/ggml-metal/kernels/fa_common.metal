@@ -278,7 +278,9 @@ void kernel_flash_attn_ext_impl(
                     smax2 = max(smax2, sm2[j*SH + tiisg]);
                 }
 
-                smax2 = simd_max(smax2);
+                // float-cast to avoid a simd_max(half2) bug on some GPUs;
+                // numerically identical elsewhere.
+                smax2 = half2(simd_max(float2(smax2)));
 
                 if (max(smax2[0], smax2[1]) <= -MAXHALF/2) {
                     // this barrier is important

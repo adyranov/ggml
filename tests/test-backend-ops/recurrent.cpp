@@ -556,6 +556,8 @@ void add_eval_cases_recurrent(std::vector<std::unique_ptr<test_case>> & test_cas
             test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {d_conv - 1 + 64, d_inner, 4, 1}, {d_conv, d_inner, 1, 1}));
         }
     }
+    // several token tiles and a partial channel tile
+    test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {4 - 1 + 130, 1000, 2, 1}, {4, 1000, 1, 1}));
 
     // BF16 input and result: short and long token kernels
     test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_BF16, {2 * 4, 1024, 2, 1}, {4, 1024, 1, 1}));

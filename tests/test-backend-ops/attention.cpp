@@ -2213,6 +2213,28 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     }
     test_cases.emplace_back(new test_lightning_indexer(128, 4, 65, 33, 2, 1, GGML_TYPE_F32, 1));
     test_cases.emplace_back(new test_lightning_indexer(128, 4, 65, 33, 2, 1, GGML_TYPE_F8_E4M3, 1));
+
+    // Keep correctness cases small while exercising query and KV tails in the blocked AMD path.
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {1, 1}, 257, 33, true, false, 0.0f, 0.0f,
+                                                    GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {1, 1}, 257, 33, true, false, 0.0f, 0.0f,
+                                                    GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {1, 1}, 257, 33, true, false, 0.0f, 0.0f,
+                                                    GGML_PREC_F32, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0));
+    test_cases.emplace_back(new test_flash_attn_ext(64, 64, 2, {1, 1}, 257, 33, true, false, 0.0f, 0.0f,
+                                                    GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_flash_attn_ext(72, 72, 2, {1, 1}, 257, 33, true, false, 0.0f, 0.0f,
+                                                    GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {1, 1}, 257, 33, true, false, 0.0f, 0.0f,
+                                                    GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_flash_attn_ext(64, 64, 2, {1, 1}, 257, 33, true, false, 0.0f, 0.0f,
+                                                    GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+    test_cases.emplace_back(new test_flash_attn_ext(64, 64, 2, {1, 1}, 257, 33, true, false, 0.0f, 0.0f,
+                                                    GGML_PREC_F32, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0));
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {1, 1}, 257, 33, true, false, 0.0f, 0.0f,
+                                                    GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {1, 1}, 257, 33, true, false, 0.0f, 0.0f,
+                                                    GGML_PREC_F32, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0));
 }
 #ifdef _MSC_VER
 #pragma optimize("", on)
@@ -2480,4 +2502,26 @@ void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
             test_cases.emplace_back(new test_top_k_rows(type, n_kv, 4, n_kv/4, 512, 3, true, 512, 1, 2024, true, 8));
         }
     }
+
+    // blocked discrete-GPU flash attention
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {1, 1}, 2048, 64, true, false, 0.0f, 0.0f,
+                                                    GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {1, 1}, 2048, 64, true, false, 0.0f, 0.0f,
+                                                    GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {1, 1}, 2048, 64, true, false, 0.0f, 0.0f,
+                                                    GGML_PREC_F32, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0));
+    test_cases.emplace_back(new test_flash_attn_ext(64, 64, 8, {1, 1}, 2048, 64, true, false, 0.0f, 0.0f,
+                                                    GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_flash_attn_ext(72, 72, 8, {1, 1}, 2048, 64, true, false, 0.0f, 0.0f,
+                                                    GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {1, 1}, 2048, 64, true, false, 0.0f, 0.0f,
+                                                    GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_flash_attn_ext(64, 64, 8, {1, 1}, 2048, 64, true, false, 0.0f, 0.0f,
+                                                    GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+    test_cases.emplace_back(new test_flash_attn_ext(64, 64, 8, {1, 1}, 2048, 64, true, false, 0.0f, 0.0f,
+                                                    GGML_PREC_F32, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0));
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {1, 1}, 2048, 64, true, false, 0.0f, 0.0f,
+                                                    GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {1, 1}, 2048, 64, true, false, 0.0f, 0.0f,
+                                                    GGML_PREC_F32, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0));
 }

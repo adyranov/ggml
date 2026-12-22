@@ -315,6 +315,96 @@ kernel void kernel_rope_vision(
     }
 }
 
+// [RMS_NORM(x)*w ->] ROPE (normal or neox) [-> VIEW -> SET_ROWS], one threadgroup per row of x. every value a thread
+// writes comes from values it read itself after the norm reduction, so dst may be x in place
+template<bool neox, typename TD>
+kernel void kernel_rope_fused_f32(
+        constant ggml_metal_kargs_rope_fused & fargs,
+        device const char * src0,
+        device const char * src1,
+        device const char * src2,
+        device const char * wn,
+        device const char * ids,
+        device       char * dst,
+        threadgroup float * shmem_f32 [[threadgroup(0)]],
+        ushort  tiitg[[thread_index_in_threadgroup]],
+        ushort3 tptg [[threads_per_threadgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        uint3   tgpig[[threadgroup_position_in_grid]]) {
+    constant ggml_metal_kargs_rope & args = fargs.rope;
+
+    const int i3 = tgpig[2];
+    const int i2 = tgpig[1];
+    const int i1 = tgpig[0];
+
+    device const float * x = (device const float *) (src0 + i3*args.nb03 + i2*args.nb02 + i1*args.nb01);
+    device const float * w = (device const float *) wn;
+
+    float scale = 1.0f;
+    if (fargs.has_norm) {
+        if (sgitg == 0) {
+            shmem_f32[tiisg] = 0.0f;
+        }
+
+        float sumf = 0.0f;
+        for (int i = tiitg; i < args.ne00; i += tptg.x) {
+            sumf += x[i]*x[i];
+        }
+        sumf = helper_reduce_sum_norm(sumf, shmem_f32, tiitg, tptg.x, tiisg, sgitg);
+
+        scale = 1.0f/sqrt(sumf/args.ne00 + fargs.eps);
+    }
+
+    device TD * y;
+    if (fargs.set_rows) {
+        const int64_t row = *((device const int64_t *) (ids + i2*fargs.ids_nb0));
+        y = (device TD *) (dst + row*fargs.row_nb) + (int64_t) i1*args.ne0;
+    } else {
+        y = (device TD *) (dst + i3*args.nb3 + i2*args.nb2 + i1*args.nb1);
+    }
+
+    float corr_dims[2];
+    rope_yarn_corr_dims(args.n_dims, args.n_ctx_orig, args.freq_base, args.beta_fast, args.beta_slow, corr_dims);
+
+    const float theta_base = (float) ((device const int32_t *) src1)[i2];
+    const float inv_ndims  = -1.f/args.n_dims;
+
+    for (int i0 = 2*tiitg; i0 < args.ne0; i0 += 2*tptg.x) {
+        if (i0 >= args.n_offs && i0 < args.n_offs + args.n_dims) {
+            const int iw = i0 - args.n_offs;
+            const int ic = iw/2;
+
+            const float theta       = theta_base * pow(args.freq_base, inv_ndims*iw);
+            const float freq_factor = args.src2 ? ((device const float *) src2)[ic] : 1.0f;
+
+            float cos_theta;
+            float sin_theta;
+            rope_yarn(theta/freq_factor, args.freq_scale, corr_dims, iw, args.ext_factor, args.attn_factor, &cos_theta, &sin_theta);
+
+            const int j0 = neox ? args.n_offs + ic : i0;
+            const int j1 = neox ? j0 + args.n_dims/2 : i0 + 1;
+
+            const float x0 = fargs.has_norm ? (x[j0]*scale)*w[j0] : x[j0];
+            const float x1 = fargs.has_norm ? (x[j1]*scale)*w[j1] : x[j1];
+
+            y[j0] = (TD) (x0*cos_theta - x1*sin_theta);
+            y[j1] = (TD) (x0*sin_theta + x1*cos_theta);
+        } else {
+            for (int j = i0; j < i0 + 2; ++j) {
+                y[j] = (TD) (fargs.has_norm ? (x[j]*scale)*w[j] : x[j]);
+            }
+        }
+    }
+}
+
+typedef decltype(kernel_rope_fused_f32<false, float>) kernel_rope_fused_t;
+
+template [[host_name("kernel_rope_fused_norm_f32")]]      kernel kernel_rope_fused_t kernel_rope_fused_f32<false, float>;
+template [[host_name("kernel_rope_fused_norm_f32_f16")]]  kernel kernel_rope_fused_t kernel_rope_fused_f32<false, half>;
+template [[host_name("kernel_rope_fused_neox_f32")]]      kernel kernel_rope_fused_t kernel_rope_fused_f32<true,  float>;
+template [[host_name("kernel_rope_fused_neox_f32_f16")]]  kernel kernel_rope_fused_t kernel_rope_fused_f32<true,  half>;
+
 typedef decltype(kernel_rope_norm<float>) kernel_rope_norm_t;
 typedef decltype(kernel_rope_neox<float>) kernel_rope_neox_t;
 typedef decltype(kernel_rope_multi<float>) kernel_rope_multi_t;

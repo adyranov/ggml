@@ -22,6 +22,25 @@ using namespace metal;
 
 #define N_SIMDWIDTH 32 // assuming SIMD group size is 32
 
+// Cross-simdgroup combine for the norm family (kernel_norm / kernel_rms_norm /
+// kernel_l2_norm): the caller pre-zeroes the staging buffer and every thread
+// combines unconditionally.
+inline float helper_reduce_sum_norm(float v, threadgroup float * shmem, ushort tpitg, ushort ntg, ushort tiisg, ushort sgitg) {
+    v = simd_sum(v);
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tiisg == 0) {
+        shmem[sgitg] = v;
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    v = shmem[tiisg];
+    v = simd_sum(v);
+    return v;
+}
+
 // ref: https://developer.apple.com/metal/Metal-Shading-Language-Specification.pdf
 //
 // cmd:

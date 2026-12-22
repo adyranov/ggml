@@ -1345,6 +1345,7 @@ struct test_depth_mix : public test_case {
     const ggml_type type_in;  // stack and cur
     const ggml_type type_out; // the result
     const bool      mm;
+    const bool      foreign_view; // a view of a tensor outside the mix between its last two nodes, as the graph of a model has
 
     std::vector<ggml_tensor *> verify;
 
@@ -1357,12 +1358,14 @@ struct test_depth_mix : public test_case {
     std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
 
     std::string vars() override {
-        return VARS_TO_STR10(type_in, type_out, mm, n, B, Q, T, shared_norm, cur_pad, cur_off);
+        return VARS_TO_STR11(type_in, type_out, mm, n, B, Q, T, shared_norm, cur_pad, cur_off, foreign_view);
     }
 
     test_depth_mix(int64_t n = 2304, int64_t B = 8, int64_t Q = 1, int64_t T = 1, bool shared_norm = false, int64_t cur_pad = 0,
-                    int64_t cur_off = 0, ggml_type type_in = GGML_TYPE_F32, ggml_type type_out = GGML_TYPE_F32, bool mm = false)
-        : n(n), B(B), Q(Q), T(T), shared_norm(shared_norm), cur_pad(cur_pad), cur_off(cur_off), type_in(type_in), type_out(type_out), mm(mm) {
+                    int64_t cur_off = 0, ggml_type type_in = GGML_TYPE_F32, ggml_type type_out = GGML_TYPE_F32, bool mm = false,
+                    bool foreign_view = false)
+        : n(n), B(B), Q(Q), T(T), shared_norm(shared_norm), cur_pad(cur_pad), cur_off(cur_off), type_in(type_in), type_out(type_out), mm(mm),
+          foreign_view(foreign_view) {
         // OUT_PROD reads and writes F32
         GGML_ASSERT(mm || (type_in == GGML_TYPE_F32 && type_out == GGML_TYPE_F32));
     }
@@ -1396,16 +1399,34 @@ struct test_depth_mix : public test_case {
         ggml_tensor * queries = T == 1 ? query : ggml_repeat(ctx, query, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n, Q, T));
         ggml_tensor * scores  = ggml_soft_max_ext(ctx, ggml_mul_mat(ctx, states, queries), nullptr, 1.0f/sqrtf((float) n), 0.0f);
         ggml_tensor * out     = nullptr;
+        ggml_tensor * other   = foreign_view ? ggml_view_2d(ctx, query, n, 1, query->nb[1], 0) : nullptr;
         if (mm) {
             const ggml_type prev = ggml_get_compute_type(ctx);
             ggml_set_compute_type(ctx, type_out);
-            out = ggml_mul_mat(ctx, ggml_cont(ctx, ggml_transpose(ctx, states)), scores);
+            ggml_tensor * states_t = ggml_cont(ctx, ggml_transpose(ctx, states));
+            if (foreign_view && gf) {
+                ggml_build_forward_expand(gf, states_t);
+                ggml_build_forward_expand(gf, other);
+            }
+            out = ggml_mul_mat(ctx, states_t, scores);
             ggml_set_compute_type(ctx, prev);
         } else {
+            if (foreign_view && gf) {
+                ggml_build_forward_expand(gf, scores);
+                ggml_build_forward_expand(gf, other);
+            }
             out = ggml_out_prod(ctx, states, ggml_transpose(ctx, scores));
         }
         ggml_set_name(out, "out");
         verify.push_back(out);
+        if (foreign_view) {
+            ggml_tensor * later = ggml_scale(ctx, other, 0.5f);
+            if (gf) {
+                ggml_build_forward_expand(gf, out);
+                ggml_build_forward_expand(gf, later);
+            }
+            verify.push_back(later);
+        }
         return out;
     }
 
@@ -4356,6 +4377,43 @@ struct test_l2_norm_batch : public test_case {
 #pragma optimize("", off)
 #endif
 
+// MoE down projection with the power-of-two amax rescale of its input (llama.cpp build_amax_src1_f16)
+struct test_moe_amax : public test_case {
+    const ggml_type type;
+    const int64_t n;
+
+    test_moe_amax(ggml_type type, int64_t n) : type(type), n(n) {}
+
+    std::string vars() override { return VARS_TO_STR2(type, n); }
+    std::string op_desc(ggml_tensor *) override { return "MOE_AMAX"; }
+    bool run_whole_graph() override { return true; }
+    double max_nmse_err() override { return 5e-4; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t n_ff = 512, n_embd = 256, n_expert = 8, n_used = 4;
+
+        // inputs past 1024 make the rescale exponent nonzero
+        ggml_tensor * x = ggml_scale(ctx, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_ff, n_used, n), 4096.0f);
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n);
+        ggml_tensor * down = ggml_new_tensor_3d(ctx, type, n_ff, n_embd, n_expert);
+
+        ggml_tensor * e = ggml_pool_1d(ctx, ggml_abs(ctx, x), GGML_OP_POOL_MAX, n_ff, n_ff, 0);
+        e = ggml_scale(ctx, e, 1.0f/1024.0f);
+        e = ggml_log  (ctx, e);
+        e = ggml_scale(ctx, e, 1.4426950408889634f);
+        e = ggml_ceil (ctx, e);
+        e = ggml_clamp(ctx, e, 0.0f, 127.0f);
+        e = ggml_scale(ctx, e, 0.6931471805599453f);
+        e = ggml_exp  (ctx, e);
+
+        return ggml_mul(ctx, ggml_mul_mat_id(ctx, down, ggml_div(ctx, x, e), ids), e);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        init_mul_mat_id_tensors(ctx, 8);
+    }
+};
+
 void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases) {
 
     // fused relu + sqr (squared ReLU)
@@ -4505,6 +4563,18 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     test_cases.emplace_back(new test_depth_mix(2304, 4, 3, 3, false, 4, 1));
     // the weighted sum as a mul_mat: F32 states and one token, without the REPEAT
     test_cases.emplace_back(new test_depth_mix(2304, 5, 1, 1, false, 0, 0, GGML_TYPE_F32, GGML_TYPE_F32, true));
+    // the mul_mat form, as on backends without OUT_PROD: Q > 1 and T > 1 with the REPEAT, unaligned rows, a shared norm
+    // and foreign views
+    for (int64_t T : { 1, 3 }) {
+        test_cases.emplace_back(new test_depth_mix(2304, 12, 4, T, false, 0, 0, GGML_TYPE_F32, GGML_TYPE_F32, true));
+        test_cases.emplace_back(new test_depth_mix(1001, 4, 3, T, false, 0, 0, GGML_TYPE_F32, GGML_TYPE_F32, true));
+        test_cases.emplace_back(new test_depth_mix(2304, 5, 3, T, true, 0, 0, GGML_TYPE_F32, GGML_TYPE_F32, true));
+    }
+    test_cases.emplace_back(new test_depth_mix(2304, 4, 3, 3, false, 4, 1, GGML_TYPE_F32, GGML_TYPE_F32, true));
+    for (bool shared_norm : { false, true }) {
+        test_cases.emplace_back(new test_depth_mix(2304, 3, 1, 1, shared_norm, 0, 0, GGML_TYPE_F32, GGML_TYPE_F32, true, true));
+        test_cases.emplace_back(new test_depth_mix(257, 16, 3, 3, shared_norm, 0, 0, GGML_TYPE_F32, GGML_TYPE_F32, true, true));
+    }
     // BF16 stack and cur: a BF16 and an F32 result, Q = 1 and 3, n % 4 != 0
     test_cases.emplace_back(new test_depth_mix(2304, 5, 1, 3, false, 0, 0, GGML_TYPE_BF16, GGML_TYPE_BF16, true));
     test_cases.emplace_back(new test_depth_mix(2304, 5, 3, 3, false, 0, 0, GGML_TYPE_BF16, GGML_TYPE_BF16, true));
@@ -4619,6 +4689,18 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
             for (bool set_rows : {false, true}) {
                 test_cases.emplace_back(new test_rms_norm_mul_rope({256, 4, 3, 1}, 1e-6f, false, set_rows, true, mode, true, true,
                                                                    set_rows_type, true, true, GGML_TYPE_F32, 64));
+            }
+        }
+    }
+    // F32 x with freq factors and partial rotation, q without and k with the KV cache write
+    for (int mode : {GGML_ROPE_TYPE_NORMAL, GGML_ROPE_TYPE_NEOX}) {
+        for (int64_t ne0 : {256, 512}) {
+            for (int n_rot : {0, 64}) {
+                for (bool ff : {false, true}) {
+                    for (bool set_rows : {false, true}) {
+                        test_cases.emplace_back(new test_rms_norm_mul_rope({ne0, 4, 5, 1}, 1e-6f, false, set_rows, true, mode, true, true, GGML_TYPE_F16, false, true, GGML_TYPE_F32, n_rot, "contiguous", GGML_OP_NONE, GGML_TYPE_COUNT, ff));
+                    }
+                }
             }
         }
     }
@@ -5247,6 +5329,12 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
 
     test_cases.emplace_back(new test_topk_moe({384, 1, 1, 1}, 6, true, true, GATING_FUNC_SQRT_SOFTPLUS, 1.5f, 1, true)); // DeepSeek-V4.1
     test_cases.emplace_back(new test_topk_moe({128, 1, 1, 1}, 8, true, true, GATING_FUNC_SIGMOID, 8.0f, 1, true)); // Inkling 2 Mini
+
+    for (ggml_type type : {GGML_TYPE_Q4_0, GGML_TYPE_Q4_K, GGML_TYPE_IQ3_XXS}) {
+        for (int64_t n : {1, 3, 64}) {
+            test_cases.emplace_back(new test_moe_amax(type, n));
+        }
+    }
 
     // Cover the supported boundaries, common k = 8 shapes, interleaved views and adds, and k = 16 fallback.
     test_cases.emplace_back(new test_moe_reduce(63,  2, 17));

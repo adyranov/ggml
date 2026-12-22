@@ -378,16 +378,28 @@ kernel void kernel_timestep_embedding_f32(
     device float * embed_data = (device float *)(dst + i*args.nb1);
 
     int half_ = args.dim / 2;
-    for (int j = tpitg.x; j < half_; j += ntg.x) {
-        float timestep = ((device float *)src0)[i];
-        float freq = (float)exp(-log((float)args.max_period) * j / half_);
-        float arg = timestep * freq;
-        embed_data[j        ] = cos(arg);
-        embed_data[j + half_] = sin(arg);
-    }
 
-    if (args.dim % 2 != 0 && tpitg.x == 0) {
-        embed_data[2 * half_] = 0.f;
+    // Single uniform store per column over the allocated row width (nb1/sizeof(float)),
+    // zero-filling padding lanes. The original scattered two-stores-per-iteration
+    // pattern miscompiled on AMD discrete non-UMA; this pass is reference-equivalent
+    // for every consumed value.
+    const int row_width = (int)(args.nb1 / sizeof(float));
+
+    const float timestep   = ((device const float *) src0)[i];
+    const float log_period = log((float) args.max_period);
+
+    for (int col = tpitg.x; col < row_width; col += ntg.x) {
+        float val;
+        if (col < half_) {
+            const float freq = (float) exp(-log_period * (float) col / (float) half_);
+            val = cos(timestep * freq);
+        } else if (col < 2 * half_) {
+            const float freq = (float) exp(-log_period * (float) (col - half_) / (float) half_);
+            val = sin(timestep * freq);
+        } else {
+            val = 0.0f;
+        }
+        embed_data[col] = val;
     }
 }
 
@@ -1008,3 +1020,35 @@ typedef decltype(kernel_top_k_mask<float>) kernel_top_k_mask_f_t;
 
 template [[host_name("kernel_top_k_mask_f16")]] kernel kernel_top_k_mask_h_t kernel_top_k_mask<half>;
 template [[host_name("kernel_top_k_mask_f32")]] kernel kernel_top_k_mask_f_t kernel_top_k_mask<float>;
+
+// one thread per row j with its K weights in registers, REL_BIAS_COLS columns per threadgroup row
+kernel void kernel_rel_bias_f32(
+        constant ggml_metal_kargs_rel_bias & args,
+        device const float * w,
+        device const float * r,
+        device const float * s,
+        device       float * dst,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tpitg[[thread_index_in_threadgroup]],
+        ushort3  ntg[[threads_per_threadgroup]]) {
+    const int j = tgpig.x*ntg.x + tpitg;
+    if (j >= args.nrows) {
+        return;
+    }
+
+    float wj[REL_BIAS_MAX_K];
+    for (int k = 0; k < REL_BIAS_MAX_K; ++k) {
+        wj[k] = k < args.K && j < args.nrows_w ? w[(int64_t) j*args.K + k] : 0.0f;
+    }
+
+    const int64_t c0 = (int64_t) tgpig.y*REL_BIAS_COLS;
+    const int64_t c1 = min(c0 + REL_BIAS_COLS, args.ncols);
+    for (int64_t c = c0; c < c1; ++c) {
+        device const float * rc = r + c*args.K;
+        float acc = 0.0f;
+        for (int k = 0; k < args.K; ++k) {
+            acc += wj[k]*rc[k];
+        }
+        dst[c*args.nrows + j] = acc - s[c];
+    }
+}
