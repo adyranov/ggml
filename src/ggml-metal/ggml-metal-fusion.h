@@ -54,6 +54,9 @@ typedef enum ggml_metal_fusion_id {
     GGML_METAL_FUSION_LOOP_CTRL,    // CONCAT + RMS_NORM + MUL_MAT + 2x (MUL_MAT + TANH + MUL) + SUB + ADD (Inkling 2 loop controller)
     GGML_METAL_FUSION_ROPE,         // [RMS_NORM + MUL] + ROPE [+ VIEW + SET_ROWS] (q/k norm, rope and the store into the cache)
     GGML_METAL_FUSION_REL_BIAS,     // PAD + MUL_MAT + SUB (relative-position bias of a weight with zero rows after it)
+    GGML_METAL_FUSION_ADD_NORM_MUL, // ADD + RMS_NORM + MUL (residual sum stored, then its norm times the weight)
+    GGML_METAL_FUSION_SHORT_CONV_GATED, // MUL(b, x) + CONCAT + state CPY + SSM_CONV + MUL(c) (gated causal short conv, few tokens)
+    GGML_METAL_FUSION_HC_POST_GATE, // [SCALE] + UNARY (sigmoid) + SCALE + DSV4_HC_POST (post weights computed in the kernel)
 } ggml_metal_fusion_id;
 
 struct ggml_metal_fusion; // defined in ggml-metal-fusion.cpp

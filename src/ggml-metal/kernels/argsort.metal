@@ -459,9 +459,13 @@ kernel void kernel_topk_moe_f32(
         output_weights[i] = 0.0f;
     }
 
-    for (int i = lane; i < n_expert; i += 32) {
-        const float v = logits_row[i];
-        wt[i / 32] = isnan(v) ? -FLT_MAX : v;
+    // the arrays are only indexed by unrolled loop counters: a computed index would move them out of registers
+    FOR_UNROLL (int i = 0; i < n_per_lane; ++i) {
+        const int expert = lane + i * 32;
+        if (expert < n_expert) {
+            const float v = logits_row[expert];
+            wt[i] = isnan(v) ? -FLT_MAX : v;
+        }
     }
 
     if (FC_topk_moe_gating == 1) {
@@ -531,15 +535,16 @@ kernel void kernel_topk_moe_f32(
             }
         }
 
-        if ((best_expert & 31) == lane) {
-            wt[best_expert / 32] = -INFINITY;
-            if (FC_topk_moe_pbias) {
-                sel[best_expert / 32] = -INFINITY;
+        FOR_UNROLL (int i = 0; i < n_per_lane; ++i) {
+            if (lane + i * 32 == best_expert) {
+                wt[i] = -INFINITY;
+                if (FC_topk_moe_pbias) {
+                    sel[i] = -INFINITY;
+                }
             }
-        }
-
-        if ((k & 31) == lane) {
-            output_weights[k / 32] = best_val;
+            if (lane + i * 32 == k) {
+                output_weights[i] = best_val;
+            }
         }
 
         if ((best_expert & 31) == lane) {

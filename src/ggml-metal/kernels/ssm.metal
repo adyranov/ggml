@@ -71,6 +71,58 @@ kernel void kernel_short_conv_f32(
     }
 }
 
+// the gated causal short conv of one channel and sequence: the conv input is b*x and the output c times the conv, with
+// b, c and x the three chunks of a row of the in-projection. a thread reads the past values of its channel before it
+// writes the state at the same positions
+kernel void kernel_short_conv_gated_f32(
+        constant ggml_metal_kargs_short_conv & args,
+        device const char * past,
+        device const char * bcx,
+        device const char * w,
+        device       char * cell,
+        device       char * dst,
+        uint tpig[[thread_position_in_grid]]) {
+    if ((int) tpig >= args.C*args.S) {
+        return;
+    }
+
+    const int c  = tpig % args.C;
+    const int s  = tpig / args.C;
+    const int K  = args.K;
+    const int K1 = K - 1;
+
+    device const float * pc = (device const float *) (past + s*args.past_nb2 + c*args.past_nb1);
+    device const float * wc = (device const float *) w + c*K;
+    device       float * dc = (device       float *) dst + (int64_t) s*args.Ts*args.C + c;
+
+    float x[SHORT_CONV_MAX_K];
+    for (int k = 0; k < K1; ++k) {
+        x[k] = pc[k];
+    }
+
+    for (int t = 0; t < args.Ts; ++t) {
+        device const float * row = (device const float *) (bcx + ((int64_t) s*args.Ts + t)*args.bcx_nb1) + c;
+
+        x[K1] = row[0]*row[2*args.C];
+
+        float y = 0.0f;
+        for (int k = 0; k < K; ++k) {
+            y += x[k]*wc[k];
+        }
+
+        dc[(int64_t) t*args.C] = row[args.C]*y;
+
+        for (int k = 0; k < K1; ++k) {
+            x[k] = x[k + 1];
+        }
+    }
+
+    device float * st = (device float *) (cell + s*args.cell_nb1) + c*K1;
+    for (int k = 0; k < K1; ++k) {
+        st[k] = x[k];
+    }
+}
+
 // ref: ggml-cpu/ops.cpp:ggml_compute_forward_ssm_conv
 kernel void kernel_ssm_conv_f32_f32(
         constant ggml_metal_kargs_ssm_conv & args,
