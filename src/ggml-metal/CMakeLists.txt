@@ -1,6 +1,7 @@
 find_library(FOUNDATION_LIBRARY Foundation REQUIRED)
 find_library(METAL_FRAMEWORK    Metal      REQUIRED)
 find_library(METALKIT_FRAMEWORK MetalKit   REQUIRED)
+find_library(IOKIT_FRAMEWORK    IOKit      REQUIRED)
 
 message(STATUS "Metal framework found")
 
@@ -19,6 +20,7 @@ target_link_libraries(ggml-metal PRIVATE
                       ${FOUNDATION_LIBRARY}
                       ${METAL_FRAMEWORK}
                       ${METALKIT_FRAMEWORK}
+                      ${IOKIT_FRAMEWORK}
                       )
 
 if (GGML_METAL_NDEBUG)

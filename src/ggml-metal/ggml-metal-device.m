@@ -10,6 +10,7 @@
 #include <Foundation/Foundation.h>
 
 #include <Metal/Metal.h>
+#include <IOKit/IOKitLib.h>
 
 #include <stdatomic.h>
 
@@ -720,6 +721,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline(ggml_meta
         /*.smem     =*/ 0,
         /*.c4       =*/ false,
         /*.cnt      =*/ false,
+        /*.ksplit   =*/ false,
     };
 
     res.pipeline = ggml_metal_pipelines_get(lib->pipelines, name);
@@ -738,6 +740,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_compile_pipeline(ggml_
         /*.smem     =*/ 0,
         /*.c4       =*/ false,
         /*.cnt      =*/ false,
+        /*.ksplit   =*/ false,
     };
 
     [lib->lock lock];
@@ -1560,12 +1563,44 @@ void ggml_metal_device_event_synchronize(ggml_metal_device_t dev, ggml_metal_eve
     GGML_UNUSED(dev);
 }
 
+// free VRAM of a discrete card as the driver counts it, other processes included
+static bool ggml_metal_device_vram_free(uint64_t registry_id, size_t * out) {
+    io_registry_entry_t entry = IOServiceGetMatchingService(kIOMainPortDefault, IORegistryEntryIDMatching(registry_id));
+    if (entry == IO_OBJECT_NULL) {
+        return false;
+    }
+
+    bool ok = false;
+    CFTypeRef stats = IORegistryEntrySearchCFProperty(entry, kIOServicePlane, CFSTR("PerformanceStatistics"),
+            kCFAllocatorDefault, kIORegistryIterateRecursively | kIORegistryIterateParents);
+    if (stats && CFGetTypeID(stats) == CFDictionaryGetTypeID()) {
+        CFTypeRef v = CFDictionaryGetValue((CFDictionaryRef) stats, CFSTR("vramFreeBytes"));
+        int64_t n = 0;
+        if (v && CFGetTypeID(v) == CFNumberGetTypeID() && CFNumberGetValue((CFNumberRef) v, kCFNumberSInt64Type, &n) && n > 0) {
+            *out = (size_t) n;
+            ok   = true;
+        }
+    }
+    if (stats) {
+        CFRelease(stats);
+    }
+    IOObjectRelease(entry);
+
+    return ok;
+}
+
 void ggml_metal_device_get_memory(ggml_metal_device_t dev, size_t * free, size_t * total) {
     if (@available(macOS 10.12, iOS 16.0, *)) {
         *total     = dev->mtl_device.recommendedMaxWorkingSetSize;
         size_t cur = dev->mtl_device.currentAllocatedSize;
         // it's possible to allocate more than `recommendedMaxWorkingSetSize`
         *free      = *total > cur ? *total - cur : 0;
+
+        // the working-set figures count this process only; on a discrete card the driver knows the rest
+        size_t vram_free = 0;
+        if (!dev->props.has_unified_memory && ggml_metal_device_vram_free(dev->mtl_device.registryID, &vram_free)) {
+            *free = MIN(*free, vram_free);
+        }
     } else {
         *free = 0;
         *total = 0;
@@ -1588,11 +1623,16 @@ static bool ggml_metal_supports_mul_mat_src1_prec(const struct ggml_tensor * op,
 
 static bool ggml_metal_supports_mul_mat_op(
         bool has_simdgroup_reduction,
+        bool has_simdgroup_mm,
         const struct ggml_tensor * op,
         bool src0_f16_has_mv,
         bool mm_path) {
-    if (!has_simdgroup_reduction ||
-        op->src[0]->type == GGML_TYPE_PTQ1_0) {
+    if (!has_simdgroup_reduction) {
+        return false;
+    }
+
+    // PTQ1_0 has the mat-vec and shared-memory GEMM kernels only, not the simdgroup-matrix ones
+    if (op->src[0]->type == GGML_TYPE_PTQ1_0 && has_simdgroup_mm) {
         return false;
     }
 
@@ -1691,6 +1731,20 @@ static bool ggml_metal_supports_cpy_type(enum ggml_type tsrc, enum ggml_type tds
             }
         case GGML_TYPE_I32:
             return tdst == GGML_TYPE_F32 || tdst == GGML_TYPE_I32;
+        default:
+            return false;
+    }
+}
+
+// the K/V types that kernel_flash_attn_ext_kv_*_f16 converts to F16
+static bool ggml_metal_fa_kv_f16_convertible(enum ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_Q8_0:
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q4_1:
+        case GGML_TYPE_Q5_0:
+        case GGML_TYPE_Q5_1:
+            return true;
         default:
             return false;
     }
@@ -2002,7 +2056,14 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 return false;
             }
             if (op->src[1]->type != op->src[2]->type) {
-                return false;
+                // without simdgroup matrices, K and V of different types run the F16 kernels after the quantized
+                // one is converted to F16
+                const bool k_ok = op->src[1]->type == GGML_TYPE_F16 || ggml_metal_fa_kv_f16_convertible(op->src[1]->type);
+                const bool v_ok = op->src[2]->type == GGML_TYPE_F16 || ggml_metal_fa_kv_f16_convertible(op->src[2]->type);
+                if (has_simdgroup_mm || op->src[5] != NULL || !k_ok || !v_ok || !has_simdgroup_reduction) {
+                    return false;
+                }
+                return !(op->src[1]->ne[0] == op->src[2]->ne[0] && (op->src[1]->ne[0] == 320 || op->src[1]->ne[0] == 576));
             }
             switch (op->src[1]->type) {
                 case GGML_TYPE_F32:
@@ -2045,6 +2106,10 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 case GGML_TYPE_Q8_0:
                 case GGML_TYPE_Q4_0:
                     return true;
+                case GGML_TYPE_F32:
+                    // the tile kernel only: the F32 vec kernels have NE = 1 alone, which stores out of bounds here
+                    return !ggml_metal_op_flash_attn_ext_use_vec(op) && op->src[5] == NULL &&
+                           !(op->src[1]->ne[0] == op->src[2]->ne[0] && op->src[1]->ne[0] == 512);
                 case GGML_TYPE_Q4_1:
                 case GGML_TYPE_Q5_0:
                 case GGML_TYPE_Q5_1:
@@ -2173,7 +2238,7 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 return has_simdgroup_reduction;
             }
             return ggml_metal_supports_mul_mat_op(
-                    has_simdgroup_reduction, op, true,
+                    has_simdgroup_reduction, has_simdgroup_mm, op, true,
                     ggml_metal_op_mul_mat_use_mm(op, has_simdgroup_mm));
         case GGML_OP_MUL_MAT_ID:
             if (op->type != GGML_TYPE_F32) { // the kernels write an F32 result
@@ -2186,7 +2251,7 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 return false;
             }
             return ggml_metal_supports_mul_mat_op(
-                    has_simdgroup_reduction, op, false,
+                    has_simdgroup_reduction, has_simdgroup_mm, op, false,
                     ggml_metal_op_mul_mat_id_use_mm(op, has_simdgroup_mm));
         case GGML_OP_CPY:
         case GGML_OP_DUP:
@@ -2196,8 +2261,7 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
             return ggml_metal_supports_cpy_type(op->src[0]->type, op->type) &&
                    ggml_metal_supports_cpy_type(op->src[1]->type, op->type);
         case GGML_OP_GET_ROWS:
-            return op->src[0]->type != GGML_TYPE_TQ1_0 &&
-                   op->src[0]->type != GGML_TYPE_PTQ1_0;
+            return true;
         case GGML_OP_SET_ROWS:
             {
                 if (op->src[0]->type == GGML_TYPE_F16) {

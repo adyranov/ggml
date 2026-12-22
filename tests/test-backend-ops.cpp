@@ -3220,15 +3220,17 @@ struct test_argmax : public test_case {
     const ggml_type type;
     const std::array<int64_t, 4> ne;
     const bool neg_inf;
+    const bool ties;
 
     std::string vars() override {
-        return VARS_TO_STR3(type, ne, neg_inf);
+        return VARS_TO_STR4(type, ne, neg_inf, ties);
     }
 
     test_argmax(ggml_type type = GGML_TYPE_F32,
             std::array<int64_t, 4> ne = {10, 100, 1, 1},
-            bool neg_inf = false)
-        : type(type), ne(ne), neg_inf(neg_inf) {}
+            bool neg_inf = false,
+            bool ties = false)
+        : type(type), ne(ne), neg_inf(neg_inf), ties(ties) {}
 
     bool run_whole_graph() override { return neg_inf; }
 
@@ -3250,11 +3252,11 @@ struct test_argmax : public test_case {
                 std::vector<float> data(ggml_nelements(t), -INFINITY);
                 ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(float));
             } else if (t->type == GGML_TYPE_F32) {
-                // initialize with unique values to avoid ties
+                // unique values, or with ties the upper half shares the maximum and the lowest index wins
                 for (int64_t r = 0; r < ggml_nrows(t); r++) {
                     std::vector<float> data(t->ne[0]);
                     for (int i = 0; i < t->ne[0]; i++) {
-                        data[i] = i;
+                        data[i] = ties ? std::min<int64_t>(i, t->ne[0]/2) : i;
                     }
                     std::shuffle(data.begin(), data.end(), rng);
                     ggml_backend_tensor_set(t, data.data(), r * t->nb[1], t->ne[0] * sizeof(float));
@@ -7973,16 +7975,17 @@ struct test_mul_mat_id_shared : public test_case {
 struct test_mul_mat_id_glu_bias : public test_case {
     const ggml_type type;
     const int64_t n;
+    const int64_t n_embd;
 
-    test_mul_mat_id_glu_bias(ggml_type type, int64_t n) : type(type), n(n) {}
+    test_mul_mat_id_glu_bias(ggml_type type, int64_t n, int64_t n_embd = 512) : type(type), n(n), n_embd(n_embd) {}
 
-    std::string vars() override { return VARS_TO_STR2(type, n); }
+    std::string vars() override { return n_embd == 512 ? VARS_TO_STR2(type, n) : VARS_TO_STR3(type, n, n_embd); }
     std::string op_desc(ggml_tensor *) override { return "MUL_MAT_ID_GLU_BIAS"; }
     bool run_whole_graph() override { return true; }
     double max_nmse_err() override { return 5e-4; }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        const int64_t n_embd = 512, n_ff = 256, n_expert = 8, n_used = 4;
+        const int64_t n_ff = 256, n_expert = 8, n_used = 4;
 
         ggml_tensor * input = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, 1, n);
         ggml_tensor * ids   = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n);
@@ -14296,6 +14299,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {5438,  3, 1, 1}));
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {1,     1, 1, 1}, true));
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {512,   4, 1, 1}, true));
+    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {32,  513, 1, 1}, false, true));
+    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {1024, 10, 1, 1}, false, true));
+    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {5438,  3, 1, 1}, false, true));
+    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {151936, 1, 1, 1}, false, true));
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {5438,  3, 1, 1}, true));
 
     for (int ne3 : {1, 3}) { // CUDA backward pass only supports ne3 == 1
@@ -15082,6 +15089,20 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_id_w4a8(GGML_TYPE_MXFP4, GGML_TYPE_F32, 8, 2, false, 32, 32, 256));
     test_cases.emplace_back(new test_mul_mat_id_w4a4(GGML_TYPE_MXFP4, GGML_TYPE_F32, 8, 2, false, 32, 32, 256));
 
+    // few weight rows with long rows at prompt batches (routers, low-rank projections): K split across threadgroups
+    for (ggml_type type_a : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_IQ3_S}) {
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32,  64, 512, 4608, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 260, 100, 8192, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 128,  40, 2816, {2, 1}, {1, 1}));
+    }
+
+    // mat-vec rows a whole number of KB apart, odd row counts and a broadcast batch
+    for (ggml_type type_a : {GGML_TYPE_Q4_1, GGML_TYPE_Q5_1, GGML_TYPE_Q5_0}) {
+        const int64_t k = type_a == GGML_TYPE_Q5_0 ? 16384 : 8192;
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32,  67, 1, k, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 256, 1, k, {2, 3}, {1, 1}));
+    }
+
     // small K at batch > 8, e.g. LoRA B matrices with K = rank
     for (ggml_type type_a : {GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_BF16}) {
         for (int64_t k : {16, 32, 48}) {
@@ -15244,6 +15265,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     // testing very large N
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 16, 2105344, 32, {1, 1}, {1, 1}));
+    // IQ mat-vecs over large matrices: the grid in threadgroup memory and K split across the simdgroups
+    for (ggml_type t : {GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_XXS}) {
+        test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 4100, 1, 4096, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 4100, 1, 6656, {1, 1}, {1, 1}));
+    }
+    // many more column tiles than row tiles, partial in both
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16,  GGML_TYPE_F32, 96, 2001, 128, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_0, GGML_TYPE_F32, 96, 2001, 128, {2, 1}, {1, 1}));
 
 #if 0
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F16, 16, 8400000, 32, {1, 1}, {1, 1}));
@@ -15806,6 +15835,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         for (int64_t n : { 1, 2, 5 }) {
             test_cases.emplace_back(new test_mul_mat_id_glu_bias(type, n));
         }
+    }
+    // IQ expert matrices whose rows hold whole 32-value chunks per lane, with a partial last row group
+    for (ggml_type type : { GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S }) {
+        test_cases.emplace_back(new test_mul_mat_id_glu_bias(type, 1, 2048));
+        test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 16, 4, false, 512, 1, 2048));
+        test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 16, 4, false, 1000, 1, 2048));
     }
 
     // gpt-oss issue with Vulkan mmq_id
@@ -16744,6 +16779,26 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
 
     test_cases.emplace_back(new test_flash_attn_ext_q8_signed_values());
+
+    // K and V caches of different types (decode batches and prompt batches)
+    for (auto kv_types : std::vector<std::pair<ggml_type, ggml_type>>{
+            {GGML_TYPE_Q8_0, GGML_TYPE_F16}, {GGML_TYPE_F16, GGML_TYPE_Q8_0}, {GGML_TYPE_Q4_0, GGML_TYPE_F16},
+            {GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}, {GGML_TYPE_Q5_1, GGML_TYPE_Q8_0}}) {
+        for (int hs : {64, 128}) {
+            for (int nb : {1, 3, 33, 64}) {
+                test_cases.emplace_back(new test_flash_attn_ext(hs, hs, 8, {4, 1}, 257, nb, true, false, 0, 0, GGML_PREC_F32,
+                            kv_types.first, kv_types.second));
+            }
+        }
+    }
+
+    // F32 K/V (TTS models that keep an F32 cache): prompt batches, odd and grouped heads, a decode batch
+    for (int hs : {40, 64, 128, 256}) {
+        for (int nb : {1, 33, 128}) {
+            test_cases.emplace_back(new test_flash_attn_ext(hs, hs, 8, {4, 1}, 257, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F32, GGML_TYPE_F32));
+        }
+    }
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 16, {1, 1}, 400, 400, false, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F32, GGML_TYPE_F32));
 
     // asymmetric head_dim (hsk != hsv) with one or both sides not 64-aligned
     test_cases.emplace_back(new test_flash_attn_ext(72, 64, 4, {1, 1}, 256, 2, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));

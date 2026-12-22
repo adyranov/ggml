@@ -28,6 +28,15 @@ template<> struct fa_tile_kv<half> {
     static void decode(raw x, int e, thread half4 & lo, thread half4 & hi) { lo = x.lo; hi = x.hi; }
 };
 
+template<> struct fa_tile_kv<float> {
+    struct raw { float4 lo, hi; };
+    static raw fetch(device const char * row, int e) {
+        device const float4 * x = (device const float4 *) row + e/4;
+        return raw{x[0], x[1]};
+    }
+    static void decode(raw x, int e, thread half4 & lo, thread half4 & hi) { lo = (half4) x.lo; hi = (half4) x.hi; }
+};
+
 // the quants of a block start 2 bytes in, so they are read 2 bytes at a time
 template<> struct fa_tile_kv<block_q8_0> {
     struct raw { half d; ushort4 q; };
@@ -62,14 +71,16 @@ template<> struct fa_tile_kv<block_q4_0> {
 
 // rows [ic0, ic0 + NKB) of columns [c0, c0 + C), NP raw values per thread. Rows past ne11 repeat the
 // last row: their scores are masked and their probabilities are zero. The reads are unconditional, so
-// nothing waits for them before the values are staged.
+// nothing waits for them before the values are staged. With a row list rl, row j is the cache row
+// rl[j]; its -1 padding entries are masked and read row 0
 template<typename b_t, short NKB, short C, short NP>
-inline void fa_tile_fetch(thread typename fa_tile_kv<b_t>::raw * pf, device const char * base, uint64_t nb, int ic0, int ne11, short c0, ushort tiitg) {
+inline void fa_tile_fetch(thread typename fa_tile_kv<b_t>::raw * pf, device const char * base, uint64_t nb, device const int * rl, int ic0, int ne11, short c0, ushort tiitg) {
     constexpr short NC = C/FA_TILE_NV;
     for (short n = 0; n < NP; ++n) {
         const short i = min(tiitg + FA_TILE_NT*n, NKB*NC - 1);
         const int   j = min(ic0 + i/NC, ne11 - 1);
-        pf[n] = fa_tile_kv<b_t>::fetch(base + (uint64_t) j*nb, c0 + FA_TILE_NV*(i%NC));
+        const int   r = rl ? max(rl[j], 0) : j;
+        pf[n] = fa_tile_kv<b_t>::fetch(base + (uint64_t) r*nb, c0 + FA_TILE_NV*(i%NC));
     }
 }
 
@@ -114,7 +125,7 @@ kernel void kernel_flash_attn_ext_tile(
         device const char * v,
         device const char * mask,
         device const char * sinks,
-        device const char * unused,     // the vec kernels' padding buffer, bound at the same index
+        device const char * rows,       // with args.has_rows: the K/V row list of each q slice (ggml_flash_attn_ext_rows)
         device       char * dst,
         device const char * ibias,
         device const char * ibins,
@@ -153,9 +164,15 @@ kernel void kernel_flash_attn_ext_tile(
     threadgroup half * sp  = (threadgroup half *) sp4;
     threadgroup half * sq  = (threadgroup half *) sq4;
 
-    const int iq1 = tgpig.x*BQ;
-    const int iq2 = tgpig.y;
+    // a tile holds the queries of args.nhq heads that share one K/V head, nqt queries per head: row r
+    // is query r%nqt of head r/nqt. nqt is a multiple of NR, so a simdgroup holds queries of one head
+    const int nqt = BQ/args.nhq;
     const int iq3 = tgpig.z;
+
+    const short r0 = sgitg*NR;
+
+    const int iq1 = (int) tgpig.x*nqt + r0%nqt; // first query of the simdgroup
+    const int iq2 = (int) tgpig.y*args.nhq + r0/nqt; // and its head
 
     const int ik2 = iq2/(args.ne02/args.ne_12_2);
     const int ik3 = iq3/(args.ne03/args.ne_12_3);
@@ -163,21 +180,22 @@ kernel void kernel_flash_attn_ext_tile(
     device const char * kh = k + ik2*args.nb12 + ik3*args.nb13;
     device const char * vh = v + ik2*args.nb22 + ik3*args.nb23;
 
-    const short r0 = sgitg*NR;
+    device const int * rl = args.has_rows ? (device const int *) rows + iq3*args.ne11 : nullptr;
 
     // the raw K or V values of the next stage
     raw_t pf[NP];
 
-    fa_tile_fetch<kv_t, NKB, CK, NPK>(pf, kh, args.nb11, 0, args.ne11, 0, tiitg);
+    fa_tile_fetch<kv_t, NKB, CK, NPK>(pf, kh, args.nb11, rl, 0, args.ne11, 0, tiitg);
 
     // rows past ne01 repeat the last query and are not written. The scores, the mask and the sinks are
     // scaled by log2(e), so the softmax runs on exp2
     for (int i = tiitg; i < BQ*DK/4; i += NT) {
         const int r = i/(DK/4);
         const int c = i%(DK/4);
-        const int iq = min(iq1 + r, args.ne01 - 1);
+        const int iq = min((int) tgpig.x*nqt + r%nqt, args.ne01 - 1);
+        const int ih = (int) tgpig.y*args.nhq + r/nqt;
 
-        const float4 x = ((device const float4 *) (q + iq*args.nb01 + iq2*args.nb02 + iq3*args.nb03))[c];
+        const float4 x = ((device const float4 *) (q + iq*args.nb01 + ih*args.nb02 + iq3*args.nb03))[c];
         ((threadgroup half4 *) sq)[r*(DK/4) + c] = (half4) (x*(args.scale*M_LOG2E_F));
     }
 
@@ -198,7 +216,7 @@ kernel void kernel_flash_attn_ext_tile(
     // the mask of the current block, fetched one block ahead
     half mr[KL*NR];
     if (has_mask) {
-        fa_tile_fetch_mask<KL, NR>(mr, mh, args.nb31, iq1 + r0, args.ne01, 0, args.ne11, tiisg);
+        fa_tile_fetch_mask<KL, NR>(mr, mh, args.nb31, iq1, args.ne01, 0, args.ne11, tiisg);
     }
 
     float m[NR];
@@ -223,7 +241,7 @@ kernel void kernel_flash_attn_ext_tile(
             for (short r = 0; r < NR; ++r) {
                 mv[kl][r] = !ic_ok ? -INFINITY : has_mask ? (float) mr[kl*NR + r] : 0.0f;
                 if (has_ibias && mv[kl][r] > -INFINITY) {
-                    const int64_t iqf = (int64_t) iq3*args.ne01 + min(iq1 + r0 + r, args.ne01 - 1);
+                    const int64_t iqf = (int64_t) iq3*args.ne01 + min(iq1 + r, args.ne01 - 1);
                     const int     bin = ((device const int *) ibins)[iqf*iargs.ne_bins + ic];
                     mv[kl][r] += ((device const float *) ibias)[(iqf*args.ne02 + iq2)*iargs.n_bins + bin];
                 }
@@ -233,7 +251,7 @@ kernel void kernel_flash_attn_ext_tile(
         }
 
         if (has_mask) {
-            fa_tile_fetch_mask<KL, NR>(mr, mh, args.nb31, iq1 + r0, args.ne01, ic0 + NKB, args.ne11, tiisg);
+            fa_tile_fetch_mask<KL, NR>(mr, mh, args.nb31, iq1, args.ne01, ic0 + NKB, args.ne11, tiisg);
         }
 
         // skip a block masked for every query of the threadgroup; the decision is uniform. The barrier
@@ -254,7 +272,7 @@ kernel void kernel_flash_attn_ext_tile(
                 all = max(all, flags[s]);
             }
             if (all == 0.0f) {
-                fa_tile_fetch<kv_t, NKB, CK, NPK>(pf, kh, args.nb11, ic0 + NKB, args.ne11, 0, tiitg);
+                fa_tile_fetch<kv_t, NKB, CK, NPK>(pf, kh, args.nb11, rl, ic0 + NKB, args.ne11, 0, tiitg);
                 continue;
             }
         }
@@ -274,22 +292,27 @@ kernel void kernel_flash_attn_ext_tile(
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
             if (kc + CK < DK) {
-                fa_tile_fetch<kv_t, NKB, CK, NPK>(pf, kh, args.nb11, ic0, args.ne11, kc + CK, tiitg);
+                fa_tile_fetch<kv_t, NKB, CK, NPK>(pf, kh, args.nb11, rl, ic0, args.ne11, kc + CK, tiitg);
             } else {
-                fa_tile_fetch<kv_t, NKB, CV, NPV>(pf, vh, args.nb21, ic0, args.ne11, 0, tiitg);
+                fa_tile_fetch<kv_t, NKB, CV, NPV>(pf, vh, args.nb21, rl, ic0, args.ne11, 0, tiitg);
             }
 
             threadgroup const half4 * qr = (threadgroup const half4 *) (sq + (r0*DK + kc));
 
+            // the products of adjacent pairs, summed in float, fuse into dot2 instructions; with dot() over float4
+            // values the conversions make the kernel 1.5x slower on GPUs without simdgroup matrices
             for (short d = 0; d < CK/4; ++d) {
-                float4 kk[KL];
+                half4 kk[KL];
                 for (short kl = 0; kl < KL; ++kl) {
-                    kk[kl] = (float4) ((threadgroup const half4 *) (skv + ((32*kl + tiisg)*SK)))[d];
+                    kk[kl] = ((threadgroup const half4 *) (skv + ((32*kl + tiisg)*SK)))[d];
                 }
                 for (short r = 0; r < NR; ++r) {
-                    const float4 qq = (float4) qr[r*(DK/4) + d];
+                    const half4 qq = qr[r*(DK/4) + d];
                     for (short kl = 0; kl < KL; ++kl) {
-                        s[kl][r] += dot(qq, kk[kl]);
+                        float t = s[kl][r];
+                        t = fma(float(qq.y), float(kk[kl].y), fma(float(qq.x), float(kk[kl].x), t));
+                        t = fma(float(qq.w), float(kk[kl].w), fma(float(qq.z), float(kk[kl].z), t));
+                        s[kl][r] = t;
                     }
                 }
             }
@@ -331,9 +354,9 @@ kernel void kernel_flash_attn_ext_tile(
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
             if (vc + CV < DV) {
-                fa_tile_fetch<kv_t, NKB, CV, NPV>(pf, vh, args.nb21, ic0, args.ne11, vc + CV, tiitg);
+                fa_tile_fetch<kv_t, NKB, CV, NPV>(pf, vh, args.nb21, rl, ic0, args.ne11, vc + CV, tiitg);
             } else {
-                fa_tile_fetch<kv_t, NKB, CK, NPK>(pf, kh, args.nb11, ic0 + NKB, args.ne11, 0, tiitg);
+                fa_tile_fetch<kv_t, NKB, CK, NPK>(pf, kh, args.nb11, rl, ic0 + NKB, args.ne11, 0, tiitg);
             }
 
             // the probabilities of four keys per read; each simdgroup reads only its own rows
@@ -379,7 +402,7 @@ kernel void kernel_flash_attn_ext_tile(
 
     // dst: [DV, ne1 (heads), ne2 (queries), ne3] f32
     for (short r = 0; r < NR; ++r) {
-        const int iq = iq1 + r0 + r;
+        const int iq = iq1 + r;
         if (iq >= args.ne01) {
             break;
         }
@@ -396,7 +419,7 @@ kernel void kernel_flash_attn_ext_tile(
     }
 }
 
-typedef decltype(kernel_flash_attn_ext_tile<128, 128, 64, 128, 128, half>) flash_attn_ext_tile_t;
+typedef decltype(kernel_flash_attn_ext_tile<128, 128, 32, 128, 128, half>) flash_attn_ext_tile_t;
 
 #define FA_TILE(dk, dv, bq, ck, cv, tn, bt)                                                                              \
 template [[host_name("kernel_flash_attn_ext_tile_dk" #dk "_dv" #dv "_" #tn "_bq" #bq)]] kernel flash_attn_ext_tile_t              \
@@ -407,10 +430,9 @@ kernel_flash_attn_ext_tile<dk, dv, bq, ck, cv, bt>;
 FA_TILE( 32,  32, 32,  32,  32, tn, bt)       \
 FA_TILE( 64,  64, 32,  64,  64, tn, bt)       \
 FA_TILE( 96,  96, 32,  96,  96, tn, bt)       \
-FA_TILE(128, 128, 64, 128, 128, tn, bt)       \
-FA_TILE(128, 128, 32, 128, 128, tn, bt)       \
+FA_TILE(128, 128, 32,  64,  64, tn, bt)       \
 FA_TILE(192, 192, 32,  64, 192, tn, bt)       \
-FA_TILE(256, 256, 32, 128, 128, tn, bt)       \
+FA_TILE(256, 256, 16, 128, 128, tn, bt)       \
 FA_TILE( 96,  64, 32,  96,  64, tn, bt)       \
 FA_TILE(128,  96, 32, 128,  96, tn, bt)       \
 FA_TILE(192, 128, 32,  64, 128, tn, bt)       \
@@ -420,10 +442,17 @@ FA_TILE(576, 512, 32,  96, 128, tn, bt)
 FA_TILE_Q(f16,  half)
 FA_TILE_Q(q8_0, block_q8_0)
 FA_TILE_Q(q4_0, block_q4_0)
+FA_TILE_Q(f32,  float)
 
 FA_TILE( 40,  40, 32,  40,  40, f16, half)
 FA_TILE( 48,  48, 32,  48,  48, f16, half)
 FA_TILE( 72,  72, 32,  72,  72, f16, half)
 FA_TILE( 80,  80, 32,  80,  80, f16, half)
 FA_TILE(112, 112, 32, 112, 112, f16, half)
+
+FA_TILE( 40,  40, 32,  40,  40, f32, float)
+FA_TILE( 48,  48, 32,  48,  48, f32, float)
+FA_TILE( 72,  72, 32,  72,  72, f32, float)
+FA_TILE( 80,  80, 32,  80,  80, f32, float)
+FA_TILE(112, 112, 32, 112, 112, f32, float)
 FA_TILE(512, 512, 32, 128, 128, f16, half)

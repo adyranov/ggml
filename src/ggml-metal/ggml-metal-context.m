@@ -83,7 +83,101 @@ struct ggml_metal {
     // error state - set when a command buffer fails during synchronize
     // once set, graph_compute will return GGML_STATUS_FAILED until the backend is recreated
     bool has_error;
+
+    // GGML_METAL_OP_PROFILE: each encoded op runs in its own command buffer and its GPU time is summed per label
+    // (=2: labels also carry the matrix shape and the ops of a fused group)
+    bool profile;
+    bool profile_shapes;
+    int  n_prof;
+    struct {
+        char     label[160];
+        double   t;
+        uint64_t n;
+    } prof[1024];
 };
+
+static void ggml_metal_profile_add(ggml_metal_t ctx, const struct ggml_cgraph * gf, int i0, int i1, double t) {
+    while (i0 + 1 < i1 && ggml_op_is_empty(gf->nodes[i0]->op)) {
+        i0++;
+    }
+
+    const struct ggml_tensor * node = gf->nodes[i0];
+    const struct ggml_tensor * src0 = node->src[0];
+    const struct ggml_tensor * src1 = node->src[1];
+
+    int n_fused = 0;
+    for (int i = i0; i < i1; i++) {
+        n_fused += !ggml_op_is_empty(gf->nodes[i]->op);
+    }
+
+    char cols[16] = "";
+    if ((node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) && src1) {
+        const int64_t n = node->op == GGML_OP_MUL_MAT ? src1->ne[1] : src1->ne[2];
+        snprintf(cols, sizeof(cols), " n%s", n == 1 ? "1" : n <= 8 ? "2-8" : n <= 64 ? "9-64" : ">64");
+    } else if (node->op == GGML_OP_FLASH_ATTN_EXT && src0) {
+        const int64_t n = src0->ne[1];
+        snprintf(cols, sizeof(cols), " n%s", n == 1 ? "1" : n <= 8 ? "2-8" : n <= 64 ? "9-64" : ">64");
+    }
+
+    char shape[96] = "";
+    if (ctx->profile_shapes) {
+        int len = 0;
+        if ((node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) && src0) {
+            len += snprintf(shape + len, sizeof(shape) - len, " k%" PRId64 " m%" PRId64, src0->ne[0], src0->ne[1]);
+        } else if (node->op == GGML_OP_FLASH_ATTN_EXT && src0 && src1) {
+            len += snprintf(shape + len, sizeof(shape) - len, " d%" PRId64 " h%" PRId64 "/%" PRId64 " kv%s",
+                    src0->ne[0], src0->ne[2], src1->ne[2], ggml_type_name(src1->type));
+        }
+        for (int i = i0 + 1; i < i1 && len < (int) sizeof(shape) - 1; i++) {
+            if (!ggml_op_is_empty(gf->nodes[i]->op)) {
+                len += snprintf(shape + len, sizeof(shape) - len, " +%s", ggml_op_desc(gf->nodes[i]));
+            }
+        }
+    }
+
+    char label[160];
+    snprintf(label, sizeof(label), "%s %s%s%s%s", ggml_op_desc(node), src0 ? ggml_type_name(src0->type) : "-", cols,
+            n_fused > 1 ? " (fused)" : "", shape);
+
+    int k = 0;
+    while (k < ctx->n_prof && strcmp(ctx->prof[k].label, label) != 0) {
+        k++;
+    }
+    if (k == ctx->n_prof) {
+        if (k == (int) (sizeof(ctx->prof)/sizeof(ctx->prof[0]))) {
+            return;
+        }
+        snprintf(ctx->prof[k].label, sizeof(ctx->prof[k].label), "%s", label);
+        ctx->n_prof++;
+    }
+    ctx->prof[k].t += t;
+    ctx->prof[k].n++;
+}
+
+static void ggml_metal_profile_print(ggml_metal_t ctx) {
+    double total = 0.0;
+    for (int k = 0; k < ctx->n_prof; k++) {
+        total += ctx->prof[k].t;
+    }
+
+    // note: llama tools silence ggml_log, the table goes to stderr
+    fprintf(stderr, "\n%s: GPU time per op (%.3f ms in total)\n", __func__, 1e3*total);
+    for (int done = 0; done < ctx->n_prof; done++) {
+        int best = -1;
+        for (int k = 0; k < ctx->n_prof; k++) {
+            if (ctx->prof[k].n > 0 && (best < 0 || ctx->prof[k].t > ctx->prof[best].t)) {
+                best = k;
+            }
+        }
+        if (best < 0) {
+            break;
+        }
+        fprintf(stderr, "%10.3f ms %5.1f%% %9" PRIu64 " x %8.2f us  %s\n", 1e3*ctx->prof[best].t,
+                total > 0 ? 100.0*ctx->prof[best].t/total : 0.0, ctx->prof[best].n,
+                1e6*ctx->prof[best].t/ctx->prof[best].n, ctx->prof[best].label);
+        ctx->prof[best].n = 0;
+    }
+}
 
 ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
     GGML_LOG_INFO("%s: allocating\n", __func__);
@@ -185,6 +279,10 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
 
         res->has_error = false;
 
+        res->profile        = getenv("GGML_METAL_OP_PROFILE") && atoi(getenv("GGML_METAL_OP_PROFILE")) > 0;
+        res->profile_shapes = res->profile && atoi(getenv("GGML_METAL_OP_PROFILE")) >= 2;
+        res->n_prof  = 0;
+
         res->gf = nil;
         res->encode_async = nil;
         for (int i = 0; i < GGML_METAL_MAX_COMMAND_BUFFERS; ++i) {
@@ -243,6 +341,10 @@ void ggml_metal_free(ggml_metal_t ctx) {
             // note: cannot use ggml_log here
             GGML_LOG_DEBUG("%s: - %s: %" PRIu64 "\n", __func__, ggml_metal_fusion_info_label(ctx->finfo, i), count);
         }
+    }
+
+    if (ctx->profile) {
+        ggml_metal_profile_print(ctx);
     }
 
     Block_release(ctx->encode_async);
@@ -600,9 +702,11 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
         if (n_cb == 1 && ctx->abort_callback == NULL && !use_capture) {
             // the first chunk is small so that the GPU starts early, and each next chunk doubles: encoding a node
             // takes less time than running it, so the GPU does not wait for the next chunk
-            int n_nodes_chunk = 32;
+            int n_nodes_chunk = ctx->profile ? 1 : 32;
 
             for (int i0 = 0; i0 < gf->n_nodes; ) {
+                const int i_first = i0;
+
                 id<MTLCommandBuffer> cmd_buf = [queue commandBufferWithUnretainedReferences];
                 [cmd_buf retain];
                 [cmd_buf enqueue];
@@ -626,12 +730,17 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
 
                 [cmd_buf commit];
 
+                if (ctx->profile) {
+                    [cmd_buf waitUntilCompleted];
+                    ggml_metal_profile_add(ctx, gf, i_first, i0, cmd_buf.GPUEndTime - cmd_buf.GPUStartTime);
+                }
+
                 // checked and released by ggml_metal_synchronize
                 [ctx->cmd_bufs_ext addObject:cmd_buf];
 
                 ctx->cmd_buf_last = cmd_buf;
 
-                n_nodes_chunk = MIN(2*n_nodes_chunk, 256);
+                n_nodes_chunk = ctx->profile ? 1 : MIN(2*n_nodes_chunk, 256);
             }
 
             return GGML_STATUS_SUCCESS;

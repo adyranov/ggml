@@ -9,28 +9,33 @@
 // accumulates a TM x TN rectangle of outputs.
 //
 // Threadgroup memory layout (S is the staging type):
-//   weights      wa[k][m]  - m contiguous, so a thread reads its TM rows of one k as a vector
+//   weights      half:  wa[m][k] - k contiguous, so a thread reads four k of one row as a vector
+//                float: wa[k][m] - m contiguous, so a thread reads its TM rows of one k as a vector
 //   activations  xb[n][k]  - k contiguous, so a thread reads four k of one column as a vector
 
 template<
     typename S, short BM, short BN, short TM, short TN,
     typename block_q, short nl,
-    void (*dequantize_func)(device const block_q *, short, thread typename value_type_4x4<S>::type &)>
+    void (*dequantize_func)(device const block_q *, short, thread typename value_type_4x4<S>::type &),
+    bool KM = true>
 struct gemm_sm {
     using S4  = typename value_type_4<S>::type;
     using Q44 = typename value_type_4x4<S>::type;
 
     enum : short {
+        // half staging: adjacent k of a row and a column pair up, which the compiler fuses into dot2 instructions
+        DOT = KM && is_same<S, half>::value,
         BK  = GEMM_SM_BK,
         NT  = (BM/TM)*(BN/TN),
-        LDA = BM + GEMM_SM_PAD_A,
+        LDA = DOT ? GEMM_SM_BK + GEMM_SM_PAD_B : BM + GEMM_SM_PAD_A,
         LDB = GEMM_SM_BK + GEMM_SM_PAD_B,
+        AOFF = DOT ? LDA : 1, // distance between two rows of the weight slab
 
         // loader units per thread: one unit decodes 16 consecutive k of one row / column
         NA  = (2*BM + (BM/TM)*(BN/TN) - 1)/((BM/TM)*(BN/TN)),
         NB  = (2*BN + (BM/TM)*(BN/TN) - 1)/((BM/TM)*(BN/TN)),
 
-        SZA = GEMM_SM_BK*(BM + GEMM_SM_PAD_A),
+        SZA = DOT ? BM*LDA : GEMM_SM_BK*(BM + GEMM_SM_PAD_A),
         SZB = BN*(GEMM_SM_BK + GEMM_SM_PAD_B),
     };
 
@@ -79,8 +84,14 @@ struct gemm_sm {
                 break;
             }
 
-            FOR_UNROLL (short i = 0; i < 16; i++) {
-                wa[(k0 + i)*LDA + row] = rg.a[p][i/4][i%4];
+            if (DOT) {
+                FOR_UNROLL (short q = 0; q < 4; q++) {
+                    *(threadgroup S4 *)(wa + row*LDA + k0 + 4*q) = rg.a[p][q];
+                }
+            } else {
+                FOR_UNROLL (short i = 0; i < 16; i++) {
+                    wa[(k0 + i)*LDA + row] = rg.a[p][i/4][i%4];
+                }
             }
         }
 
@@ -107,6 +118,25 @@ struct gemm_sm {
 
             FOR_UNROLL (short j = 0; j < TN; j++) {
                 bv[j] = *(threadgroup const S4 *)(xb + j*LDB + k4);
+            }
+
+            if (DOT) {
+                S4 av[TM];
+
+                FOR_UNROLL (short i = 0; i < TM; i++) {
+                    av[i] = *(threadgroup const S4 *)(wa + i*LDA + k4);
+                }
+
+                FOR_UNROLL (short j = 0; j < TN; j++) {
+                    FOR_UNROLL (short i = 0; i < TM; i++) {
+                        float t = acc[i][j];
+                        t = fma(float(av[i].y), float(bv[j].y), fma(float(av[i].x), float(bv[j].x), t));
+                        t = fma(float(av[i].w), float(bv[j].w), fma(float(av[i].z), float(bv[j].z), t));
+                        acc[i][j] = t;
+                    }
+                }
+
+                continue;
             }
 
             FOR_UNROLL (short kk = 0; kk < 4; kk++) {
@@ -161,7 +191,7 @@ struct gemm_sm {
                 fetch(ld, rg);
             }
 
-            mac(wa + tm*TM, xb + tn*TN*LDB, acc);
+            mac(wa + tm*TM*AOFF, xb + tn*TN*LDB, acc);
 
             ib ^= 1;
         }
@@ -183,10 +213,13 @@ kernel void kernel_gemm_sm(
         ushort tiitg[[thread_index_in_threadgroup]]) {
     using G = gemm_sm<S, BM, BN, TM, TN, block_q, nl, dequantize_func>;
 
-    // output tile: weight rows [r0, r0 + BM) by activation columns [c0, c0 + BN) of matrix z = i12 + ne12*i13
+    // output tile: weight rows [r0, r0 + BM) by activation columns [c0, c0 + BN) of matrix z = i12 + ne12*i13;
+    // with nsplit > 1, K chunk s of it, written to matrix tgpig.z = z*nsplit + s of the scratch
+    const int ns  = max(args.nsplit, 1);
     const int r0  = tgpig.y*BM;
     const int c0  = tgpig.x*BN;
-    const int z   = tgpig.z;
+    const int z   = tgpig.z / ns;
+    const int k0  = (tgpig.z % ns)*args.kchunk;
     const int i12 = z % args.ne12;
     const int i13 = z / args.ne12;
 
@@ -195,23 +228,26 @@ kernel void kernel_gemm_sm(
 
     typename G::loader ld;
 
-    ld.il = tiitg & 1;
+    // the thread's first unit of 16 k
+    const int u0 = k0/16 + (tiitg & 1);
+
+    ld.il = nl == 1 ? (tiitg & 1) : u0 % nl;
 
     FOR_UNROLL (short p = 0; p < G::NA; p++) {
         const int row = min(r0 + ((tiitg + p*G::NT) >> 1), args.ne0 - 1);
 
-        ld.xa[p] = (device const block_q *)(w0 + args.nb01*row) + (ld.il/nl);
+        ld.xa[p] = (device const block_q *)(w0 + args.nb01*row) + u0/nl;
     }
 
     FOR_UNROLL (short p = 0; p < G::NB; p++) {
         const int col = min(c0 + ((tiitg + p*G::NT) >> 1), args.ne1 - 1);
 
-        ld.yb[p] = (device const float *)(src1 + args.nb13*i13 + args.nb12*i12 + args.nb11*col) + 16*(tiitg & 1);
+        ld.yb[p] = (device const float *)(src1 + args.nb13*i13 + args.nb12*i12 + args.nb11*col) + 16*(tiitg & 1) + k0;
     }
 
     float acc[TM][TN];
 
-    G::run(ld, shmem, args.ne00, tiitg, acc);
+    G::run(ld, shmem, ns > 1 ? args.kchunk : args.ne00, tiitg, acc);
 
     const short tm = tiitg % (BM/TM);
     const short tn = tiitg / (BM/TM);
@@ -225,7 +261,7 @@ kernel void kernel_gemm_sm(
             continue;
         }
 
-        device float * D = (device float *) dst + (uint64_t) z*args.ne1*args.ne0 + (uint64_t) col*args.ne0 + m0;
+        device float * D = (device float *) dst + (uint64_t) tgpig.z*args.ne1*args.ne0 + (uint64_t) col*args.ne0 + m0;
 
         if (m0 + TM <= args.ne0) {
             FOR_UNROLL (short i = 0; i < TM/4; i++) {
@@ -239,6 +275,30 @@ kernel void kernel_gemm_sm(
             }
         }
     }
+}
+
+kernel void kernel_gemm_sm_reduce(
+        constant ggml_metal_kargs_gemm_sm_reduce & args,
+        device const char * src,
+        device       char * dst,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiitg[[thread_index_in_threadgroup]],
+        ushort3  ntg[[threads_per_threadgroup]]) {
+    const int i = tgpig.x*ntg.x + tiitg;
+    const int z = tgpig.y;
+
+    if (i >= args.n4) {
+        return;
+    }
+
+    device const float4 * s4 = (device const float4 *) src + (uint64_t) z*args.nsplit*args.n4 + i;
+
+    float4 sum = s4[0];
+    for (int s = 1; s < args.nsplit; ++s) {
+        sum += s4[(uint64_t) s*args.n4];
+    }
+
+    ((device float4 *) dst)[(uint64_t) z*args.n4 + i] = sum;
 }
 
 // indirect: one threadgroup per (expert tile, BM rows). The prepass lists, per tile, the expert,
@@ -257,7 +317,8 @@ kernel void kernel_gemm_sm_id(
         threadgroup  char * shmem [[threadgroup(0)]],
         uint3  tgpig[[threadgroup_position_in_grid]],
         ushort tiitg[[thread_index_in_threadgroup]]) {
-    using G = gemm_sm<S, BM, BN, TM, TN, block_q, nl, dequantize_func>;
+    // the expert tiles are faster with the m-contiguous weight slab
+    using G = gemm_sm<S, BM, BN, TM, TN, block_q, nl, dequantize_func, false>;
 
     const int tile = tgpig.x;
     const int r0   = tgpig.y*BM;
@@ -335,17 +396,19 @@ typedef decltype(kernel_gemm_sm_id<half, 128, 16, 8, 2, float4x4, 1, dequantize_
 typedef decltype(kernel_gemm_sm_id<half, 32, 32, 4, 4, float4x4, 1, dequantize_f32>) gemm_sm_id32_t;
 
 #define GEMM_SM_TYPES(X, S, SUF) \
+    X(q1_0,    block_q1_0,    8,     dequantize_q1_0,    S, SUF) \
+    X(q2_0,    block_q2_0,    4,     dequantize_q2_0,    S, SUF) \
     X(q4_0,    block_q4_0,    2,     dequantize_q4_0,    S, SUF) \
     X(q4_1,    block_q4_1,    2,     dequantize_q4_1,    S, SUF) \
     X(q5_0,    block_q5_0,    2,     dequantize_q5_0,    S, SUF) \
     X(q5_1,    block_q5_1,    2,     dequantize_q5_1,    S, SUF) \
-    X(q8_0,    block_q8_0,    2,     dequantize_q8_0,    S, SUF) \
+    X(q8_0,    block_q8_0,    2,     dequantize_q8_0_w,  S, SUF) \
     X(mxfp4,   block_mxfp4,   2,     dequantize_mxfp4,   S, SUF) \
     X(iq4_nl,  block_iq4_nl,  2,     dequantize_iq4_nl,  S, SUF) \
     X(q2_K,    block_q2_K,    QK_NL, dequantize_q2_K,    S, SUF) \
     X(q3_K,    block_q3_K,    QK_NL, dequantize_q3_K,    S, SUF) \
-    X(q4_K,    block_q4_K,    QK_NL, dequantize_q4_K,    S, SUF) \
-    X(q5_K,    block_q5_K,    QK_NL, dequantize_q5_K,    S, SUF) \
+    X(q4_K,    block_q4_K,    QK_NL, dequantize_q4_K_w,  S, SUF) \
+    X(q5_K,    block_q5_K,    QK_NL, dequantize_q5_K_w,  S, SUF) \
     X(q6_K,    block_q6_K,    QK_NL, dequantize_q6_K,    S, SUF) \
     X(iq4_xs,  block_iq4_xs,  QK_NL, dequantize_iq4_xs,  S, SUF) \
     X(iq2_xxs, block_iq2_xxs, QK_NL, dequantize_iq2_xxs, S, SUF) \
@@ -354,7 +417,10 @@ typedef decltype(kernel_gemm_sm_id<half, 32, 32, 4, 4, float4x4, 1, dequantize_f
     X(iq3_xxs, block_iq3_xxs, QK_NL, dequantize_iq3_xxs, S, SUF) \
     X(iq3_s,   block_iq3_s,   QK_NL, dequantize_iq3_s,   S, SUF) \
     X(iq1_s,   block_iq1_s,   QK_NL, dequantize_iq1_s,   S, SUF) \
-    X(iq1_m,   block_iq1_m,   QK_NL, dequantize_iq1_m,   S, SUF)
+    X(iq1_m,   block_iq1_m,   QK_NL, dequantize_iq1_m,   S, SUF) \
+    X(tq1_0,   block_tq1_0,   QK_NL, dequantize_tq1_0,   S, SUF) \
+    X(tq2_0,   block_tq2_0,   QK_NL, dequantize_tq2_0,   S, SUF) \
+    X(ptq1_0,  block_ptq1_0,  8,     dequantize_ptq1_0,  S, SUF)
 
 #define GEMM_SM_INST(NAME, BLK, NL, DEQ, S, SUF) \
     template [[host_name("kernel_gemm_sm_"    #NAME SUF)]] kernel gemm_sm_t    kernel_gemm_sm   <S, GEMM_SM_BM, GEMM_SM_BN, GEMM_SM_TM, GEMM_SM_TN, BLK, NL, DEQ>; \

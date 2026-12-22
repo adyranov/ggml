@@ -1,5 +1,7 @@
 #include "common.h"
 
+// ties keep the highest index, like the CPU backend: each thread keeps its last maximum and
+// the reductions take the largest index among the tied maxima
 kernel void kernel_argmax_f32(
         constant ggml_metal_kargs_argmax & args,
         device   const char * src0,
@@ -16,7 +18,7 @@ kernel void kernel_argmax_f32(
     int32_t larg = -1;
 
     for (int i00 = tpitg; i00 < args.ne00; i00 += ntg) {
-        if (x_row[i00] > lmax || (larg < 0 && x_row[i00] == lmax)) {
+        if (x_row[i00] >= lmax) {
             lmax = x_row[i00];
             larg = i00;
         }
@@ -84,7 +86,7 @@ kernel void kernel_argmax_part_f32(
     int32_t larg = -1;
 
     for (int i00 = start + tpitg.x; i00 < end; i00 += ntg.x) {
-        if (x_row[i00] > lmax || (larg < 0 && x_row[i00] == lmax)) {
+        if (x_row[i00] >= lmax) {
             lmax = x_row[i00];
             larg = i00;
         }
@@ -151,7 +153,7 @@ kernel void kernel_argmax_final_f32(
     int32_t larg = -1;
 
     for (int i = tpitg.x; i < npart; i += ntg.x) {
-        if (tmp_arg[row*npart + i] >= 0 && (tmp_max[row*npart + i] > lmax || (larg < 0 && tmp_max[row*npart + i] == lmax))) {
+        if (tmp_arg[row*npart + i] >= 0 && tmp_max[row*npart + i] >= lmax) {
             lmax = tmp_max[row*npart + i];
             larg = tmp_arg[row*npart + i];
         }

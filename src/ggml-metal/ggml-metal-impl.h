@@ -115,6 +115,9 @@
 #define N_R0_TQ1_0 4
 #define N_SG_TQ1_0 2
 
+#define N_R0_PTQ1_0 4
+#define N_SG_PTQ1_0 2
+
 // function constants offsets
 #define FC_FLASH_ATTN_EXT_PAD          100
 #define FC_FLASH_ATTN_EXT_BLK          200
@@ -539,6 +542,9 @@ typedef struct {
     int32_t  n_kv_max_padded;
     int32_t  has_sinks;
     int32_t  has_mask;
+    int32_t  nhqg; // > 0: the query rows are this many heads of one token that share a KV head
+    int32_t  has_rows; // tile kernel: K/V rows are read through the row list of each q slice
+    int32_t  nhq;      // tile kernel: heads per query tile
 } ggml_metal_kargs_flash_attn_ext_vec;
 
 typedef struct {
@@ -572,7 +578,16 @@ typedef struct {
     int32_t  ne1;
     int16_t  r2;
     int16_t  r3;
+    int32_t  nsplit; // shared-memory GEMM: K chunks per output tile (0 or 1: none)
+    int32_t  kchunk; // shared-memory GEMM: K per chunk when nsplit > 1
+    int32_t  mfast;  // shared-memory GEMM: grid x walks the weight rows, y the activation columns
 } ggml_metal_kargs_mul_mm;
+
+// sum of the K chunks of a split shared-memory GEMM: matrix z of the result is the sum of matrices z*nsplit .. z*nsplit + nsplit - 1
+typedef struct {
+    int32_t n4;     // float4 per matrix
+    int32_t nsplit;
+} ggml_metal_kargs_gemm_sm_reduce;
 
 typedef struct {
     int32_t  ne00;
