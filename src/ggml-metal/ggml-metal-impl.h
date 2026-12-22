@@ -832,7 +832,11 @@ typedef struct {
     int32_t  K_OC;
     int32_t  s0;
     int32_t  p0;
+    int32_t  oct; // output channels per threadgroup of the tiled kernel
 } ggml_metal_kargs_col2im_1d;
+
+// input columns per threadgroup of the tiled COL2IM_1D
+#define COL2IM_TILE_T 64
 
 typedef struct {
     int32_t T;
@@ -884,6 +888,38 @@ typedef struct {
     int32_t  nk;    // reduction length per split
 } ggml_metal_kargs_conv_2d;
 
+// implicit GEMM CONV_2D/CONV_3D: one layout for both, a 2D convolution has depth 1
+typedef struct {
+    int32_t  IW;
+    int32_t  IH;
+    int32_t  ID;
+    int32_t  OW;
+    int32_t  OH;
+    int32_t  OD;
+    int32_t  KW;
+    int32_t  KH;
+    int32_t  KD;
+    int32_t  IC;
+    int32_t  OC;
+    int32_t  s0;
+    int32_t  s1;
+    int32_t  s2;
+    int32_t  p0;
+    int32_t  p1;
+    int32_t  p2;
+    int32_t  d0;
+    int32_t  d1;
+    int32_t  d2;
+    uint64_t nbx_w;  // input strides: width, height, depth, channel, image
+    uint64_t nbx_h;
+    uint64_t nbx_d;
+    uint64_t nbx_c;
+    uint64_t nbx_n;
+    uint64_t nbw_oc; // kernel row of one output channel
+    uint64_t nbd_oc; // dst strides: output channel, image
+    uint64_t nbd_n;
+} ggml_metal_kargs_conv_sm;
+
 typedef struct {
     int32_t  ne;     // output elements
     int32_t  nsplit;
@@ -933,6 +969,8 @@ typedef struct {
     int32_t  KH;
     int32_t  KW;
     int32_t  KHW; // KH * KW, pre-computed on CPU to save GPU resources
+    int32_t  OW;
+    int32_t  OH;
 } ggml_metal_kargs_im2col;
 
 typedef struct {

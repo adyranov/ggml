@@ -13,11 +13,26 @@
 //                float: wa[k][m] - m contiguous, so a thread reads its TM rows of one k as a vector
 //   activations  xb[n][k]  - k contiguous, so a thread reads four k of one column as a vector
 
+// BF16 weights in the half slab: the loader moves their bits unchanged and the inner loop widens them, so
+// weights past the half range stay exact while the activations are staged in half as for the other types
+template<typename T4> inline float4 gemm_sm_wb(T4 x) { return float4(x); }
+#if defined(GGML_METAL_HAS_BF16)
+template<> inline float4 gemm_sm_wb<half4>(half4 x) { return float4(as_type<bfloat4>(x)); }
+
+void dequantize_bf16_bits(device const bfloat4x4 * src, short il, thread half4x4 & reg) {
+    for (short i = 0; i < 4; i++) {
+        reg[i] = as_type<half4>((*src)[i]);
+    }
+}
+#endif
+
 template<
     typename S, short BM, short BN, short TM, short TN,
     typename block_q, short nl,
     void (*dequantize_func)(device const block_q *, short, thread typename value_type_4x4<S>::type &),
-    bool KM = true>
+    typename T1 = float,
+    bool KM = true,
+    bool WB = false>
 struct gemm_sm {
     using S4  = typename value_type_4<S>::type;
     using Q44 = typename value_type_4x4<S>::type;
@@ -41,7 +56,7 @@ struct gemm_sm {
 
     struct loader {
         device const block_q * xa[NA];
-        device const float   * yb[NB];
+        device const T1      * yb[NB];
         short il;
     };
 
@@ -58,7 +73,7 @@ struct gemm_sm {
 
         FOR_UNROLL (short p = 0; p < NB; p++) {
             FOR_UNROLL (short q = 0; q < 4; q++) {
-                rg.b[p][q] = *((device const float4 *) ld.yb[p] + q);
+                rg.b[p][q] = float4(*((device const vec<T1, 4> *) ld.yb[p] + q));
             }
         }
 
@@ -125,6 +140,20 @@ struct gemm_sm {
 
                 FOR_UNROLL (short i = 0; i < TM; i++) {
                     av[i] = *(threadgroup const S4 *)(wa + i*LDA + k4);
+                }
+
+                if (WB) {
+                    FOR_UNROLL (short i = 0; i < TM; i++) {
+                        const float4 a = gemm_sm_wb(av[i]);
+                        FOR_UNROLL (short j = 0; j < TN; j++) {
+                            float t = acc[i][j];
+                            t = fma(a.y, float(bv[j].y), fma(a.x, float(bv[j].x), t));
+                            t = fma(a.w, float(bv[j].w), fma(a.z, float(bv[j].z), t));
+                            acc[i][j] = t;
+                        }
+                    }
+
+                    continue;
                 }
 
                 FOR_UNROLL (short j = 0; j < TN; j++) {
@@ -198,11 +227,13 @@ struct gemm_sm {
     }
 };
 
-// dense: dst[i1][i0] = sum_k src0[i0][k]*src1[i1][k], src1 is F32 with unit stride along k
+// dense: dst[i1][i0] = sum_k src0[i0][k]*src1[i1][k], src1 is T1 with unit stride along k
 template<
     typename S, short BM, short BN, short TM, short TN,
     typename block_q, short nl,
-    void (*dequantize_func)(device const block_q *, short, thread typename value_type_4x4<S>::type &)>
+    void (*dequantize_func)(device const block_q *, short, thread typename value_type_4x4<S>::type &),
+    typename T1 = float,
+    bool WB = false>
 kernel void kernel_gemm_sm(
         constant ggml_metal_kargs_mul_mm & args,
         device const char * src0,
@@ -211,13 +242,13 @@ kernel void kernel_gemm_sm(
         threadgroup  char * shmem [[threadgroup(0)]],
         uint3  tgpig[[threadgroup_position_in_grid]],
         ushort tiitg[[thread_index_in_threadgroup]]) {
-    using G = gemm_sm<S, BM, BN, TM, TN, block_q, nl, dequantize_func>;
+    using G = gemm_sm<S, BM, BN, TM, TN, block_q, nl, dequantize_func, T1, true, WB>;
 
     // output tile: weight rows [r0, r0 + BM) by activation columns [c0, c0 + BN) of matrix z = i12 + ne12*i13;
     // with nsplit > 1, K chunk s of it, written to matrix tgpig.z = z*nsplit + s of the scratch
     const int ns  = max(args.nsplit, 1);
-    const int r0  = tgpig.y*BM;
-    const int c0  = tgpig.x*BN;
+    const int r0  = (args.mfast ? tgpig.x : tgpig.y)*BM;
+    const int c0  = (args.mfast ? tgpig.y : tgpig.x)*BN;
     const int z   = tgpig.z / ns;
     const int k0  = (tgpig.z % ns)*args.kchunk;
     const int i12 = z % args.ne12;
@@ -242,7 +273,7 @@ kernel void kernel_gemm_sm(
     FOR_UNROLL (short p = 0; p < G::NB; p++) {
         const int col = min(c0 + ((tiitg + p*G::NT) >> 1), args.ne1 - 1);
 
-        ld.yb[p] = (device const float *)(src1 + args.nb13*i13 + args.nb12*i12 + args.nb11*col) + 16*(tiitg & 1) + k0;
+        ld.yb[p] = (device const T1 *)(src1 + args.nb13*i13 + args.nb12*i12 + args.nb11*col) + 16*(tiitg & 1) + k0;
     }
 
     float acc[TM][TN];
@@ -318,7 +349,7 @@ kernel void kernel_gemm_sm_id(
         uint3  tgpig[[threadgroup_position_in_grid]],
         ushort tiitg[[thread_index_in_threadgroup]]) {
     // the expert tiles are faster with the m-contiguous weight slab
-    using G = gemm_sm<S, BM, BN, TM, TN, block_q, nl, dequantize_func, false>;
+    using G = gemm_sm<S, BM, BN, TM, TN, block_q, nl, dequantize_func, float, false>;
 
     const int tile = tgpig.x;
     const int r0   = tgpig.y*BM;
@@ -389,6 +420,272 @@ kernel void kernel_gemm_sm_id(
     }
 }
 
+// implicit GEMM convolution: dst[n][oc][p] = sum_k patch[n][p][k]*kernel[oc][k] with k = (ic, kd, kh, kw),
+// the patches gathered from the input as each K step is staged. kernel: TK, each output channel's K
+// values contiguous; input: F32; dst: contiguous. The last K step is zero-padded past K.
+// D3 = false compiles the depth terms out for CONV_2D
+template<typename S, short BM, short BN, short TM, short TN, typename TK, bool D3>
+kernel void kernel_conv_sm(
+        constant ggml_metal_kargs_conv_sm & args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiitg[[thread_index_in_threadgroup]]) {
+    using G = gemm_sm<S, BM, BN, TM, TN, half4x4, 1, dequantize_f16, TK>;
+
+    const int OHW  = args.OW*args.OH;
+    const int NP   = D3 ? OHW*args.OD : OHW;
+    const int KHW  = args.KW*args.KH;
+    const int KDHW = D3 ? KHW*args.KD : KHW;
+    const int K    = KDHW*args.IC;
+
+    const int r0 = tgpig.y*BM;
+    const int c0 = tgpig.x*BN;
+    const int n  = tgpig.z;
+
+    // this thread stages k0 .. k0 + 15 of every K step
+    const short k0 = (tiitg & 1)*16;
+
+    device const char * x = src1 + (uint64_t) n*args.nbx_n;
+
+    int iw0[G::NA];
+    int ih0[G::NA];
+    int id0[G::NA];
+
+    FOR_UNROLL (short p = 0; p < G::NA; p++) {
+        const int row = min(r0 + ((tiitg + p*G::NT) >> 1), NP - 1);
+        const int od  = D3 ? row/OHW : 0;
+        const int rhw = row - od*OHW;
+        const int oh  = rhw/args.OW;
+
+        iw0[p] = (rhw - oh*args.OW)*args.s0 - args.p0;
+        ih0[p] = oh*args.s1 - args.p1;
+        id0[p] = od*args.s2 - args.p2;
+    }
+
+    device const TK * yb[G::NB];
+
+    FOR_UNROLL (short p = 0; p < G::NB; p++) {
+        const int col = min(c0 + ((tiitg + p*G::NT) >> 1), args.OC - 1);
+
+        yb[p] = (device const TK *) (src0 + (uint64_t) col*args.nbw_oc) + k0;
+    }
+
+    typename G::staged rg;
+
+    // gather the 16 patch values of each unit and read the kernel rows of the K step starting at k
+    auto fetch = [&](int k) {
+        // one row of taps: the gather steps along the input row and to the next channel
+        if (!D3 && args.KH == 1 && args.IH == 1) {
+            FOR_UNROLL (short p = 0; p < G::NA; p++) {
+                const int kk = k + k0;
+                int ic  = kk/args.KW;
+                int kw  = kk - ic*args.KW;
+                int iiw = iw0[p] + kw*args.d0;
+
+                device const char * xc = x + (uint64_t) ic*args.nbx_c;
+
+                FOR_UNROLL (short i = 0; i < 16; i++) {
+                    float v = 0.0f;
+                    if (ic < args.IC && iiw >= 0 && iiw < args.IW) {
+                        v = *(device const float *) (xc + (uint64_t) iiw*args.nbx_w);
+                    }
+                    rg.a[p][i/4][i%4] = S(v);
+
+                    iiw += args.d0;
+                    if (++kw == args.KW) {
+                        kw  = 0;
+                        iiw = iw0[p];
+                        ic++;
+                        xc += args.nbx_c;
+                    }
+                }
+            }
+        } else if (args.KW == 3 && args.d0 == 1 && args.nbx_w == sizeof(float)) {
+            // three adjacent taps per kernel row: one 3-wide load per row; 16 values span at most 6 rows
+            FOR_UNROLL (short p = 0; p < G::NA; p++) {
+                const int kk = k + k0;
+                int ic = kk/KDHW;
+                int r  = kk - ic*KDHW;
+                int kd = D3 ? r/KHW : 0;
+                r -= kd*KHW;
+                int kh = r/3;
+                const int kw0 = r - kh*3;
+                const int w   = iw0[p];
+
+                float t[6][3];
+
+                FOR_UNROLL (short j = 0; j < 6; j++) {
+                    const int iid = id0[p] + kd*args.d2;
+                    const int iih = ih0[p] + kh*args.d1;
+                    const bool rv = ic < args.IC && iih >= 0 && iih < args.IH && (!D3 || (iid >= 0 && iid < args.ID));
+
+                    device const float * xr = (device const float *) (x + (uint64_t) ic*args.nbx_c +
+                            (D3 ? (int64_t) iid*args.nbx_d : 0) + (int64_t) iih*args.nbx_h) + w;
+
+                    if (rv && w >= 0 && w + 2 < args.IW) {
+                        const packed_float3 q = *(device const packed_float3 *) xr;
+                        t[j][0] = q[0];
+                        t[j][1] = q[1];
+                        t[j][2] = q[2];
+                    } else {
+                        FOR_UNROLL (short i = 0; i < 3; i++) {
+                            t[j][i] = rv && w + i >= 0 && w + i < args.IW ? xr[i] : 0.0f;
+                        }
+                    }
+
+                    if (++kh == args.KH) {
+                        kh = 0;
+                        if (!D3 || ++kd == args.KD) {
+                            kd = 0;
+                            ic++;
+                        }
+                    }
+                }
+
+                // static indices into t for each phase of the first tap
+                switch (kw0) {
+                    case 0:  FOR_UNROLL (short i = 0; i < 16; i++) { rg.a[p][i/4][i%4] = S(t[ i     /3][ i     %3]); } break;
+                    case 1:  FOR_UNROLL (short i = 0; i < 16; i++) { rg.a[p][i/4][i%4] = S(t[(i + 1)/3][(i + 1)%3]); } break;
+                    default: FOR_UNROLL (short i = 0; i < 16; i++) { rg.a[p][i/4][i%4] = S(t[(i + 2)/3][(i + 2)%3]); } break;
+                }
+            }
+        } else
+        FOR_UNROLL (short p = 0; p < G::NA; p++) {
+            const int kk = k + k0;
+            int ic = kk/KDHW;
+            int r  = kk - ic*KDHW;
+            int kd = D3 ? r/KHW : 0;
+            r -= kd*KHW;
+            int kh = r/args.KW;
+            int kw = r - kh*args.KW;
+
+            // the input row of the current (ic, kd, kh) and whether it lies inside the input
+            device const char * xr;
+            bool rv;
+            auto row = [&]() {
+                const int iid = id0[p] + kd*args.d2;
+                const int iih = ih0[p] + kh*args.d1;
+                rv = ic < args.IC && iih >= 0 && iih < args.IH && (!D3 || (iid >= 0 && iid < args.ID));
+                xr = x + (uint64_t) ic*args.nbx_c + (D3 ? (int64_t) iid*args.nbx_d : 0) + (int64_t) iih*args.nbx_h;
+            };
+            row();
+            int iiw = iw0[p] + kw*args.d0;
+
+            FOR_UNROLL (short i = 0; i < 16; i++) {
+                float v = 0.0f;
+                if (rv && iiw >= 0 && iiw < args.IW) {
+                    v = *(device const float *) (xr + (int64_t) iiw*args.nbx_w);
+                }
+                rg.a[p][i/4][i%4] = S(v);
+
+                iiw += args.d0;
+                if (++kw == args.KW) {
+                    kw  = 0;
+                    iiw = iw0[p];
+                    if (++kh == args.KH) {
+                        kh = 0;
+                        if (!D3 || ++kd == args.KD) {
+                            kd = 0;
+                            ic++;
+                        }
+                    }
+                    row();
+                }
+            }
+        }
+
+        // the kernel row of an output channel ends at K: the tail reads stop there
+        const int nv = K - (k + k0);
+
+        FOR_UNROLL (short p = 0; p < G::NB; p++) {
+            if (nv >= 16) {
+                FOR_UNROLL (short q = 0; q < 4; q++) {
+                    rg.b[p][q] = float4(*((device const vec<TK, 4> *) yb[p] + q));
+                }
+            } else {
+                FOR_UNROLL (short i = 0; i < 16; i++) {
+                    rg.b[p][i/4][i%4] = i < nv ? float(yb[p][i]) : 0.0f;
+                }
+            }
+            yb[p] += GEMM_SM_BK;
+        }
+    };
+
+    threadgroup S * buf = (threadgroup S *) shmem;
+
+    const short tm = tiitg % (BM/TM);
+    const short tn = tiitg / (BM/TM);
+
+    float acc[TM][TN];
+
+    FOR_UNROLL (short i = 0; i < TM; i++) {
+        FOR_UNROLL (short j = 0; j < TN; j++) {
+            acc[i][j] = 0.0f;
+        }
+    }
+
+    fetch(0);
+
+    short ib = 0;
+
+    for (int k = 0; k < K; k += GEMM_SM_BK) {
+        threadgroup S * wa = buf + ib*(G::SZA + G::SZB);
+        threadgroup S * xb = wa + G::SZA;
+
+        G::put(wa, xb, rg, tiitg);
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (k + GEMM_SM_BK < K) {
+            fetch(k + GEMM_SM_BK);
+        }
+
+        G::mac(wa + tm*TM*G::AOFF, xb + tn*TN*G::LDB, acc);
+
+        ib ^= 1;
+    }
+
+    const int m0 = r0 + tm*TM;
+
+    FOR_UNROLL (short j = 0; j < TN; j++) {
+        const int col = c0 + tn*TN + j;
+
+        if (col >= args.OC) {
+            continue;
+        }
+
+        device float * D = (device float *) (dst + (uint64_t) n*args.nbd_n + (uint64_t) col*args.nbd_oc) + m0;
+
+        if (m0 + TM <= NP && NP % 4 == 0) {
+            FOR_UNROLL (short i = 0; i < TM/4; i++) {
+                *((device float4 *) D + i) = float4(acc[4*i][j], acc[4*i + 1][j], acc[4*i + 2][j], acc[4*i + 3][j]);
+            }
+        } else {
+            FOR_UNROLL (short i = 0; i < TM; i++) {
+                if (m0 + i < NP) {
+                    D[i] = acc[i][j];
+                }
+            }
+        }
+    }
+}
+
+typedef decltype(kernel_conv_sm<float, 64, 64, 8, 4, half, false>) conv_sm_t;
+
+#define CONV_SM_INST(DIM, D3, TKN, TK, S, SUF) \
+    template [[host_name("kernel_conv_sm_"     DIM "_" TKN SUF)]] kernel conv_sm_t kernel_conv_sm<S, GEMM_SM_BM,     GEMM_SM_BN,     GEMM_SM_TM,     GEMM_SM_TN,     TK, D3>; \
+    template [[host_name("kernel_conv_sm_n32_" DIM "_" TKN SUF)]] kernel conv_sm_t kernel_conv_sm<S, GEMM_SM_N32_BM, GEMM_SM_N32_BN, GEMM_SM_N32_TM, GEMM_SM_N32_TN, TK, D3>;
+
+CONV_SM_INST("2d", false, "f16", half,  half,  "")
+CONV_SM_INST("2d", false, "f16", half,  float, "_prec_f32")
+CONV_SM_INST("2d", false, "f32", float, float, "_prec_f32")
+CONV_SM_INST("3d", true,  "f16", half,  half,  "")
+CONV_SM_INST("3d", true,  "f16", half,  float, "_prec_f32")
+CONV_SM_INST("3d", true,  "f32", float, float, "_prec_f32")
+
 typedef decltype(kernel_gemm_sm<half, 64, 64, 8, 4, float4x4, 1, dequantize_f32>)    gemm_sm_t;
 typedef decltype(kernel_gemm_sm<half, GEMM_SM_N32_BM, GEMM_SM_N32_BN, GEMM_SM_N32_TM, GEMM_SM_N32_TN, float4x4, 1, dequantize_f32>) gemm_sm_n32_t;
 typedef decltype(kernel_gemm_sm_id<half, 64, 32, 8, 4, float4x4, 1, dequantize_f32>) gemm_sm_id_t;
@@ -439,5 +736,17 @@ GEMM_SM_INST(bf16, bfloat4x4, 1, dequantize_bf16, float, "_prec_f32")
 
 // half staging
 GEMM_SM_TYPES(GEMM_SM_INST, half, "")
+#if defined(GGML_METAL_HAS_BF16)
+template [[host_name("kernel_gemm_sm_bf16")]]     kernel gemm_sm_t     kernel_gemm_sm<half, GEMM_SM_BM,     GEMM_SM_BN,     GEMM_SM_TM,     GEMM_SM_TN,     bfloat4x4, 1, dequantize_bf16_bits, float, true>;
+template [[host_name("kernel_gemm_sm_n32_bf16")]] kernel gemm_sm_n32_t kernel_gemm_sm<half, GEMM_SM_N32_BM, GEMM_SM_N32_BN, GEMM_SM_N32_TM, GEMM_SM_N32_TN, bfloat4x4, 1, dequantize_bf16_bits, float, true>;
+#endif
 template [[host_name("kernel_gemm_sm_id32_mxfp4")]] kernel gemm_sm_id32_t kernel_gemm_sm_id<half, GEMM_SM_ID32_BM, GEMM_SM_ID_BN, GEMM_SM_ID32_TM, GEMM_SM_ID_TN, block_mxfp4, 2, dequantize_mxfp4>;
 GEMM_SM_INST(f16, half4x4, 1, dequantize_f16, half, "")
+
+// F16 activations against F16 weights: the im2col convolutions, whose kernel is the second operand
+#define GEMM_SM_INST_F16_F16(S, SUF) \
+    template [[host_name("kernel_gemm_sm_f16_f16" SUF)]]     kernel gemm_sm_t     kernel_gemm_sm<S, GEMM_SM_BM,     GEMM_SM_BN,     GEMM_SM_TM,     GEMM_SM_TN,     half4x4, 1, dequantize_f16, half>; \
+    template [[host_name("kernel_gemm_sm_n32_f16_f16" SUF)]] kernel gemm_sm_n32_t kernel_gemm_sm<S, GEMM_SM_N32_BM, GEMM_SM_N32_BN, GEMM_SM_N32_TM, GEMM_SM_N32_TN, half4x4, 1, dequantize_f16, half>;
+
+GEMM_SM_INST_F16_F16(float, "_prec_f32")
+GEMM_SM_INST_F16_F16(half, "")

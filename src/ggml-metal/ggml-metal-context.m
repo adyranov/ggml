@@ -127,6 +127,13 @@ static void ggml_metal_profile_add(ggml_metal_t ctx, const struct ggml_cgraph * 
         } else if (node->op == GGML_OP_FLASH_ATTN_EXT && src0 && src1) {
             len += snprintf(shape + len, sizeof(shape) - len, " d%" PRId64 " h%" PRId64 "/%" PRId64 " kv%s",
                     src0->ne[0], src0->ne[2], src1->ne[2], ggml_type_name(src1->type));
+        } else if (node->op == GGML_OP_CONV_2D && src0) {
+            len += snprintf(shape + len, sizeof(shape) - len, " k%" PRId64 "x%" PRId64 " ic%" PRId64 " oc%" PRId64 " w%" PRId64,
+                    src0->ne[0], src0->ne[1], src0->ne[2], src0->ne[3], node->ne[0]);
+        } else if (node->op == GGML_OP_CONV_3D && src0) {
+            len += snprintf(shape + len, sizeof(shape) - len, " k%" PRId64 "x%" PRId64 "x%" PRId64 " ic%d oc%d %" PRId64 "x%" PRId64 "x%" PRId64,
+                    src0->ne[0], src0->ne[1], src0->ne[2], ggml_get_op_params_i32(node, 9), ggml_get_op_params_i32(node, 11),
+                    node->ne[0], node->ne[1], node->ne[2]);
         }
         for (int i = i0 + 1; i < i1 && len < (int) sizeof(shape) - 1; i++) {
             if (!ggml_op_is_empty(gf->nodes[i]->op)) {
