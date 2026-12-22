@@ -69,6 +69,9 @@ void         fa_vec_set_override(fa_vec_cfg_t cfg);
 void         fa_vec_clear_override();
 fa_vec_cfg_t fa_vec_baseline_cfg(int dk, int dv);
 
+// Non-Apple tuning key, outside the MTLGPUFamilyApple range (unknown devices report 0).
+constexpr int FA_VEC_FAMILY_AMD_WAVE32 = 64;
+
 // Keyed by Apple GPU family; an untuned family matches no row and gets the baseline.
 fa_vec_cfg_t fa_vec_pick(int gpu_family, int dtype, int dk, int dv, int64_t ne11, int64_t ne01);
 

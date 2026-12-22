@@ -1,5 +1,6 @@
 #import "ggml-metal-device.h"
 #import "ggml-metal-fusion.h"
+#import "ggml-metal-ops.h"
 
 #import "ggml-impl.h"
 #import "ggml-backend-impl.h"
@@ -114,6 +115,7 @@ int ggml_metal_pipeline_max_theads_per_threadgroup(struct ggml_metal_pipeline_wi
 //   ggml_metallib_<name>_{start,end} embed-symbol stem.
 #define GGML_METAL_LIBS \
     X(FA_AUX,          fa_aux)         \
+    X(FA_TILE,         fa_tile)        \
     X(FA_F8_E4M3,      fa_f8_e4m3)     \
     X(FA_F16,          fa_f16)         \
     X(FA_F32,          fa_f32)         \
@@ -135,6 +137,7 @@ int ggml_metal_pipeline_max_theads_per_threadgroup(struct ggml_metal_pipeline_wi
     X(MUL_MV_MMA,      mul_mv_mma)     \
     X(MUL_MM,          mul_mm)         \
     X(MUL_MM_TENSOR,   mul_mm_tensor)  \
+    X(GEMM_SM,         gemm_sm)        \
     X(QUANTIZE,        quantize)       \
     X(SOFTMAX,         softmax)        \
     X(NORM,            norm)           \
@@ -924,6 +927,10 @@ struct ggml_metal_device {
 
     // virtual address for GPU memory allocations
     atomic_uintptr_t addr_virt;
+
+    // shared buffer for small copies to and from private buffers, created on first use
+    NSLock * staging_lock;
+    id<MTLBuffer> staging;
 };
 
 //
@@ -1168,6 +1175,9 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
                 dev->props.has_simdgroup_reduction  = [dev->mtl_device supportsFamily:MTLGPUFamilyApple7];
                 dev->props.has_simdgroup_reduction |= [dev->mtl_device supportsFamily:MTLGPUFamilyMetal3_GGML];
 
+                // discrete GPUs report SIMD-group reduction through the Common2 family only
+                dev->props.has_simdgroup_reduction |= [dev->mtl_device supportsFamily:MTLGPUFamilyCommon2];
+
                 dev->props.has_simdgroup_mm = [dev->mtl_device supportsFamily:MTLGPUFamilyApple7];
                 dev->props.has_unified_memory = dev->mtl_device.hasUnifiedMemory;
 
@@ -1329,6 +1339,18 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
                     GGML_LOG_ERROR("%s: error: failed to create library\n", __func__);
                 }
 
+                // a discrete GPU without simdgroup matrices whose kernels run 32 lanes wide (RDNA): the
+                // reductions of the kernels span 32 lanes, so other widths keep those ops on the CPU. The
+                // width is read from a compiled kernel, as small kernels can report a different one
+                dev->props.wave32 = false;
+                if (dev->library && !dev->props.has_simdgroup_mm && !dev->props.has_unified_memory) {
+                    struct ggml_metal_pipeline_with_params ppl = ggml_metal_library_compile_pipeline(
+                        dev->library, "kernel_gemm_sm_q4_0", "kernel_gemm_sm_q4_0", NULL);
+                    dev->props.wave32 = ppl.pipeline && ppl.pipeline->obj.threadExecutionWidth == 32;
+                }
+
+                dev->staging_lock = [[NSLock alloc] init];
+
                 if (dev->props.use_residency_sets) {
                     dev->rsets = ggml_metal_rsets_init(dev);
                 } else {
@@ -1367,7 +1389,12 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
                     }
                 }
 
+                GGML_LOG_INFO("%s: kernel family         = %s\n", __func__,
+                        dev->props.has_simdgroup_mm ? (dev->props.has_tensor ? "simdgroup matrix + tensor" : "simdgroup matrix") :
+                        dev->props.wave32           ? "wave32 shared-memory GEMM" :
+                                                      "no simdgroup reductions: mat-mul, attention and norms on the CPU");
                 GGML_LOG_INFO("%s: simdgroup reduction   = %s\n", __func__, dev->props.has_simdgroup_reduction ? "true" : "false");
+                GGML_LOG_INFO("%s: wave32 kernels        = %s\n", __func__, dev->props.wave32                  ? "true" : "false");
                 GGML_LOG_INFO("%s: simdgroup matrix mul. = %s\n", __func__, dev->props.has_simdgroup_mm        ? "true" : "false");
                 GGML_LOG_INFO("%s: has unified memory    = %s\n", __func__, dev->props.has_unified_memory      ? "true" : "false");
                 GGML_LOG_INFO("%s: has bfloat            = %s\n", __func__, dev->props.has_bfloat              ? "true" : "false");
@@ -1397,6 +1424,11 @@ void ggml_metal_device_free(ggml_metal_device_t dev) {
 
         ggml_metal_library_free(dev->library);
         dev->library = NULL;
+
+        [dev->staging release];
+        dev->staging = nil;
+        [dev->staging_lock release];
+        dev->staging_lock = nil;
 
         if (dev->mtl_queue) {
             [dev->mtl_queue release];
@@ -1657,7 +1689,8 @@ static bool ggml_metal_supports_cpy_type(enum ggml_type tsrc, enum ggml_type tds
 
 bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_tensor * op) {
     const bool has_simdgroup_mm        = dev->props.has_simdgroup_mm;
-    const bool has_simdgroup_reduction = dev->props.has_simdgroup_reduction;
+    // without simdgroup matrices, the reductions are only valid on wave32 GPUs
+    const bool has_simdgroup_reduction = dev->props.has_simdgroup_reduction && (dev->props.has_simdgroup_mm || dev->props.wave32);
     const bool has_bfloat              = dev->props.has_bfloat;
 
     if (!has_bfloat) {
@@ -1827,6 +1860,10 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
         case GGML_OP_TRI:
             return ggml_is_contiguous_rows(op->src[0]);
         case GGML_OP_SUM_ROWS:
+            // SUM_ROWS handles non-contiguous (transposed) src0 via nb00 byte-strided
+            // access, eliminating the ggml_cont in the transpose+cont+sum_rows
+            // "sum_cols" pattern.
+            return has_simdgroup_reduction;
         case GGML_OP_CUMSUM:
         case GGML_OP_MEAN:
         case GGML_OP_SOFT_MAX:
@@ -1886,7 +1923,8 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
         case GGML_OP_ROLL:
             return op->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[0]);
         case GGML_OP_FLASH_ATTN_EXT:
-            if (ggml_flash_attn_ext_has_bias(op)) {
+            // indexed bias: only the vec and tile kernels of devices without simdgroup matrices read it
+            if (ggml_flash_attn_ext_has_bias(op) && (has_simdgroup_mm || op->src[7] == NULL || op->src[5] != NULL)) {
                 return false;
             }
             // K/V row lists (ggml_flash_attn_ext_rows): one list of cache rows per q slice
@@ -1979,13 +2017,38 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 default:
                     return false;
             }
-            return has_simdgroup_mm; // TODO: over-restricted for vec-kernels
+            // Apple Silicon (simdgroup matrix-multiply available): the upstream vec kernel
+            // (small batch) and simdgroup_mm kernel (large batch) are both valid. The vec
+            // kernel needs only simdgroup reduction, which Apple Silicon always has.
+            if (has_simdgroup_mm) {
+                return has_simdgroup_reduction;
+            }
+            // without simdgroup matrices (wave32 AMD): the vec kernel takes small batches of heads that are
+            // a multiple of 32, the tile kernel everything else. Neither has K = V heads of 320 or 576
+            if (!has_simdgroup_reduction) {
+                return false;
+            }
+            if (op->src[1]->ne[0] == op->src[2]->ne[0] && (op->src[1]->ne[0] == 320 || op->src[1]->ne[0] == 576)) {
+                return false;
+            }
+            switch (op->src[1]->type) {
+                case GGML_TYPE_F16:
+                case GGML_TYPE_Q8_0:
+                case GGML_TYPE_Q4_0:
+                    return true;
+                case GGML_TYPE_Q4_1:
+                case GGML_TYPE_Q5_0:
+                case GGML_TYPE_Q5_1:
+                    // no tile kernel reads these: K/V rows and batches of 32 or more queries convert them to F16 first
+                    return ggml_metal_op_flash_attn_ext_use_vec(op) || op->src[5] != NULL || op->src[0]->ne[1] >= 32;
+                default:
+                    return false;
+            }
         case GGML_OP_LIGHTNING_INDEXER:
             if (op->src[0]->ne[0] != OP_LIGHTNING_INDEXER_DK) {
                 return false;
             }
-            if (!has_simdgroup_mm ||
-                op->src[0]->type != GGML_TYPE_F32 ||
+            if (op->src[0]->type != GGML_TYPE_F32 ||
                 op->src[2]->type != GGML_TYPE_F32 ||
                 op->src[3]->type != GGML_TYPE_F16 ||
                 op->type         != GGML_TYPE_F32 ||
@@ -2526,9 +2589,55 @@ void ggml_metal_buffer_memset_tensor(ggml_metal_buffer_t buf, struct ggml_tensor
     }
 }
 
+// copies up to this size go through the device staging buffer: wrapping the host memory instead pins it, and
+// creating a buffer per call costs milliseconds on discrete GPUs (e.g. a hidden-state row per speculative step)
+#define GGML_METAL_STAGING_SIZE (64u << 10)
+
+// blit between the staging buffer and a private buffer; to_staging selects the direction
+static void ggml_metal_buffer_staged_copy(ggml_metal_buffer_t buf, struct ggml_metal_buffer_id bid, void * host, size_t size, bool to_staging) {
+    ggml_metal_device_t dev = buf->dev;
+
+    [dev->staging_lock lock];
+
+    if (dev->staging == nil) {
+        dev->staging = [dev->mtl_device newBufferWithLength:GGML_METAL_STAGING_SIZE options:MTLResourceStorageModeShared];
+        GGML_ASSERT(dev->staging);
+    }
+
+    if (!to_staging) {
+        memcpy([dev->staging contents], host, size);
+    }
+
+    id<MTLCommandBuffer> cmd_buf = [dev->mtl_queue commandBufferWithUnretainedReferences];
+    id<MTLBlitCommandEncoder> encoder = [cmd_buf blitCommandEncoder];
+    if (to_staging) {
+        [encoder copyFromBuffer:bid.metal sourceOffset:bid.offs toBuffer:dev->staging destinationOffset:0 size:size];
+    } else {
+        [encoder copyFromBuffer:dev->staging sourceOffset:0 toBuffer:bid.metal destinationOffset:bid.offs size:size];
+    }
+    [encoder endEncoding];
+    [cmd_buf commit];
+    [cmd_buf waitUntilCompleted];
+
+    if (to_staging) {
+        memcpy(host, [dev->staging contents], size);
+    }
+
+    [dev->staging_lock unlock];
+}
+
 void ggml_metal_buffer_set_tensor(ggml_metal_buffer_t buf, struct ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     if (buf->is_shared) {
         memcpy((char *) tensor->data + offset, data, size);
+        return;
+    }
+
+    if (size <= GGML_METAL_STAGING_SIZE) {
+        @autoreleasepool {
+            struct ggml_metal_buffer_id bid_dst = ggml_metal_buffer_get_id(buf, tensor);
+            bid_dst.offs += offset;
+            ggml_metal_buffer_staged_copy(buf, bid_dst, (void *)(uintptr_t) data, size, false);
+        }
         return;
     }
 
@@ -2539,6 +2648,12 @@ void ggml_metal_buffer_set_tensor(ggml_metal_buffer_t buf, struct ggml_tensor * 
                                                                length:size
                                                               options:MTLResourceStorageModeShared
                                                           deallocator:nil];
+        if (buf_src == nil) {
+            // no-copy wrapping needs page-aligned memory; stage through a copy otherwise
+            buf_src = [buf->dev->mtl_device newBufferWithBytes:data_ptr
+                                                        length:size
+                                                       options:MTLResourceStorageModeShared];
+        }
 
         GGML_ASSERT(buf_src);
 
@@ -2588,6 +2703,15 @@ void ggml_metal_buffer_get_tensor(ggml_metal_buffer_t buf, const struct ggml_ten
         return;
     }
 
+    if (size <= GGML_METAL_STAGING_SIZE) {
+        @autoreleasepool {
+            struct ggml_metal_buffer_id bid_src = ggml_metal_buffer_get_id(buf, tensor);
+            bid_src.offs += offset;
+            ggml_metal_buffer_staged_copy(buf, bid_src, data, size, true);
+        }
+        return;
+    }
+
     @autoreleasepool {
         // src
         struct ggml_metal_buffer_id bid_src = ggml_metal_buffer_get_id(buf, tensor);
@@ -2598,6 +2722,11 @@ void ggml_metal_buffer_get_tensor(ggml_metal_buffer_t buf, const struct ggml_ten
                                                                length:size
                                                               options:MTLResourceStorageModeShared
                                                           deallocator:nil];
+        // no-copy wrapping needs page-aligned memory; stage through a copy otherwise
+        const bool copy_dst = buf_dst == nil;
+        if (copy_dst) {
+            buf_dst = [buf->dev->mtl_device newBufferWithLength:size options:MTLResourceStorageModeShared];
+        }
 
         GGML_ASSERT(buf_dst);
 
@@ -2617,6 +2746,10 @@ void ggml_metal_buffer_get_tensor(ggml_metal_buffer_t buf, const struct ggml_ten
 
         [cmd_buf commit];
         [cmd_buf waitUntilCompleted];
+
+        if (copy_dst) {
+            memcpy(data, [buf_dst contents], size);
+        }
 
         [buf_dst release];
     }
@@ -2672,6 +2805,18 @@ void ggml_metal_buffer_set_tensor_n(ggml_metal_buffer_t buf, struct ggml_tensor 
                                                                length:max_data - min_data
                                                               options:MTLResourceStorageModeShared
                                                           deallocator:nil];
+        if (buf_src == nil) {
+            // no-copy wrapping needs page-aligned memory; the span may cover unmapped
+            // gaps between the sources, so copy each tensor on its own instead
+            for (size_t i = 0; i < n_tensors; i++) {
+                if (sizes[i] == 0) {
+                    continue;
+                }
+                ggml_backend_buffer_t tensor_buf_ggml = tensors[i]->view_src ? tensors[i]->view_src->buffer : tensors[i]->buffer;
+                ggml_metal_buffer_set_tensor((ggml_metal_buffer_t) tensor_buf_ggml->context, tensors[i], data[i], offsets[i], sizes[i]);
+            }
+            return;
+        }
 
         GGML_ASSERT(buf_src);
 
@@ -2729,6 +2874,18 @@ void ggml_metal_buffer_get_tensor_n(ggml_metal_buffer_t buf, const struct ggml_t
                                                                length:max_data - min_data
                                                               options:MTLResourceStorageModeShared
                                                           deallocator:nil];
+        if (buf_dst == nil) {
+            // no-copy wrapping needs page-aligned memory; the span may cover unmapped
+            // gaps between the destinations, so copy each tensor on its own instead
+            for (size_t i = 0; i < n_tensors; i++) {
+                if (sizes[i] == 0) {
+                    continue;
+                }
+                ggml_backend_buffer_t tensor_buf_ggml = tensors[i]->view_src ? tensors[i]->view_src->buffer : tensors[i]->buffer;
+                ggml_metal_buffer_get_tensor((ggml_metal_buffer_t) tensor_buf_ggml->context, tensors[i], data[i], offsets[i], sizes[i]);
+            }
+            return;
+        }
 
         GGML_ASSERT(buf_dst);
 

@@ -35,6 +35,7 @@
 
 #define N_R0_Q4_0 4
 #define N_SG_Q4_0 2
+#define N_SG_Q4_0_AMD 1
 
 #define N_R0_Q4_1 4
 #define N_SG_Q4_1 2
@@ -68,6 +69,8 @@
 
 #define N_R0_Q5_K 1
 #define N_SG_Q5_K 2
+#define N_R0_Q5_K_AMD 2
+#define N_SG_Q5_K_AMD 1
 
 #define N_R0_Q6_K 2
 #define N_SG_Q6_K 2
@@ -400,6 +403,16 @@ typedef struct {
     bool     inplace;
 } ggml_metal_kargs_rope;
 
+// [RMS_NORM(x)*w ->] ROPE [-> VIEW -> SET_ROWS]: the norm of each row before the rope, the rows stored at their indices
+typedef struct {
+    ggml_metal_kargs_rope rope;
+    float    eps;
+    int32_t  has_norm;
+    int32_t  set_rows;
+    uint64_t ids_nb0; // set_rows: the index of token i2 is at i2*ids_nb0
+    uint64_t row_nb;  // set_rows: the rows of the destination
+} ggml_metal_kargs_rope_fused;
+
 typedef struct {
     int32_t  ne0;
     int32_t  ne1;
@@ -523,6 +536,8 @@ typedef struct {
     int32_t  n_head_log2;
     float    logit_softcap;
     int32_t  n_kv_max_padded;
+    int32_t  has_sinks;
+    int32_t  has_mask;
 } ggml_metal_kargs_flash_attn_ext_vec;
 
 typedef struct {
@@ -659,6 +674,11 @@ typedef struct {
     int32_t  nr0;
 } ggml_metal_kargs_mul_mv_id;
 
+typedef struct {
+    int32_t nr_tg; // dst rows each threadgroup computes
+    int32_t op;    // 0: swiglu, 1: geglu
+} ggml_metal_kargs_mul_mv_id_glu;
+
 // NORM
 // RMS_NORM
 typedef struct {
@@ -696,6 +716,67 @@ typedef struct {
     uint64_t nb3;
     float    eps;
 } ggml_metal_kargs_l2_norm;
+
+// [x*w ->] l2_norm(x, eps)*scale + bias [-> *f], w with one row per (i1, i2, i3) modulo its shape, f one value per (i2, i3)
+typedef struct {
+    ggml_metal_kargs_l2_norm l2;
+    float    scale;
+    float    bias;
+    int32_t  has_w;
+    int32_t  has_f;
+    int32_t  new1;
+    int32_t  new2;
+    int32_t  new3;
+    uint64_t nbw1;
+    uint64_t nbw2;
+    uint64_t nbw3;
+    int32_t  nef2;
+    int32_t  nef3;
+    uint64_t nbf2;
+    uint64_t nbf3;
+} ggml_metal_kargs_l2_clip;
+
+#define DEPTH_MIX_MAX_ROWS 16
+
+// softmax over [stack; rms_norm(cur)] scored against one query per threadgroup, and the weighted sum, written as [Q, n, T]
+typedef struct {
+    int32_t  n;
+    int32_t  B;
+    int32_t  Q;
+    uint64_t stack_nb1;
+    uint64_t stack_nb2;
+    uint64_t cur_nb2;
+    uint64_t query_nb1;
+    int32_t  norm_cur;
+    int32_t  vec4;
+    float    eps;
+    float    scale;
+} ggml_metal_kargs_depth_mix;
+
+// loop controller: the down product of rms_norm([cur; msg]) into gate, then the gain and forget products and the combine
+typedef struct {
+    int32_t  n;
+    int32_t  rank;
+    uint64_t cur_nb1;
+    uint64_t msg_nb1;
+    uint64_t wd_nb1;
+    uint64_t wg_nb1;
+    uint64_t wf_nb1;
+    uint64_t gate_nb1;
+    uint64_t dst_nb1;
+    float    eps;
+} ggml_metal_kargs_loop_ctrl;
+
+#define REL_BIAS_MAX_K 16
+#define REL_BIAS_COLS  8
+
+// PAD(w, zero rows after) -> MUL_MAT(., r) -> SUB(s): row j of column c is dot(w[j], r[c]) - s[c], -s[c] past the rows of w
+typedef struct {
+    int32_t K;
+    int32_t nrows_w;
+    int32_t nrows;
+    int64_t ncols;
+} ggml_metal_kargs_rel_bias;
 
 typedef struct {
     int64_t  ne00;
@@ -881,6 +962,24 @@ typedef struct{
     float    limit;
 } ggml_metal_kargs_glu;
 
+// situ: act = s1*tanh(s0*g + b0) + b1, lin = s3*tanh(s2*u + b2) + b3, dst = act*sigmoid(g)*lin
+typedef struct {
+    int32_t  ne0;
+    int32_t  ne1;
+    int32_t  ne2;
+    uint64_t nbg1;
+    uint64_t nbg2;
+    uint64_t nbg3;
+    uint64_t nbu1;
+    uint64_t nbu2;
+    uint64_t nbu3;
+    uint64_t nb1;
+    uint64_t nb2;
+    uint64_t nb3;
+    float    s[4];
+    float    b[4];
+} ggml_metal_kargs_situ;
+
 typedef struct {
     uint64_t np;
 } ggml_metal_kargs_sum;
@@ -983,6 +1082,22 @@ typedef struct {
     uint64_t nb1;
     uint64_t nb2;
 } ggml_metal_kargs_ssm_conv;
+
+// CONCAT(past, cur^T) -> state store -> SSM_CONV -> ADD(cur) -> SCALE [-> ADD(res)], one thread per (channel, seq)
+typedef struct {
+    int32_t  C;
+    int32_t  K;
+    int32_t  Ts;
+    int32_t  S;
+    uint64_t past_nb1; // channel
+    uint64_t past_nb2; // seq
+    uint64_t cell_nb1; // seq, channels are K - 1 floats apart
+    float    scale;
+    float    bias;
+    int32_t  has_res;
+    int32_t  n_heads; // input-dependent taps: K per head and token, 0 for none
+    uint64_t dyn_nb1; // token
+} ggml_metal_kargs_short_conv;
 
 typedef struct {
     int64_t  d_state;
@@ -1341,6 +1456,13 @@ typedef struct {
     int64_t val;
 } ggml_metal_kargs_memset;
 
+// indexed bias of ggml_flash_attn_ext_set_bias: the mask of query i, head h, column c gains
+// bias[(i*n_head + h)*n_bins + bins[i*ne_bins + c]], with queries of all streams flattened
+typedef struct {
+    int32_t n_bins;  // 0: no indexed bias
+    int32_t ne_bins; // columns per row of bins
+} ggml_metal_kargs_flash_attn_ext_ibias;
+
 typedef struct {
     int32_t  n_kv;
     int32_t  n_batch;
@@ -1491,5 +1613,37 @@ typedef struct {
 typedef struct {
     int64_t ne;
 } ggml_metal_kargs_silu_back;
+
+// shared-memory GEMM (GPUs without simdgroup matrices): the output block per threadgroup is
+// BM rows of src0 by BN columns of src1, and each thread accumulates TM x TN of it
+#define GEMM_SM_BK     32 // K step, one 32-weight block
+#define GEMM_SM_PAD_A   8 // padding of a row of the weight slab, in elements
+#define GEMM_SM_PAD_B   4 // padding of a row of the activation slab, in elements
+
+#define GEMM_SM_BM     64
+#define GEMM_SM_BN     64
+#define GEMM_SM_TM      8
+#define GEMM_SM_TN      4
+
+// short batches: a smaller tile, so that few columns still fill the GPU
+#define GEMM_SM_N32_BM 32
+#define GEMM_SM_N32_BN 32
+#define GEMM_SM_N32_TM  4
+#define GEMM_SM_N32_TN  4
+
+// indirect variant: the tile width is the entry tile of kernel_mul_mm_id_map0
+#define GEMM_SM_ID_BM  64
+#define GEMM_SM_ID_BN  32
+#define GEMM_SM_ID_TM   8
+#define GEMM_SM_ID_TN   4
+
+// MXFP4 experts run faster with half the rows per tile
+#define GEMM_SM_ID32_BM 32
+#define GEMM_SM_ID32_TM  4
+
+// indirect variant for experts that receive few entries: half the tile width
+#define GEMM_SM_ID16_BM 128
+#define GEMM_SM_ID16_BN  16
+#define GEMM_SM_ID16_TN   2
 
 #endif // GGML_METAL_IMPL

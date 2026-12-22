@@ -3,6 +3,74 @@
 constant bool FC_ssm_conv_silu [[function_constant(FC_SSM_CONV + 1)]];
 constant int  FC_ssm_conv_nc    [[function_constant(FC_SSM_CONV + 2)]];
 
+#define SHORT_CONV_MAX_K 8
+
+// the causal short conv of one channel and sequence over its tokens: the window of the last K inputs stays in registers.
+// a thread reads its past and cur values before it writes the state and dst at the same positions, so the state may be
+// past itself and dst may be cur or the residual
+kernel void kernel_short_conv_f32(
+        constant ggml_metal_kargs_short_conv & args,
+        device const char * past,
+        device const char * cur,
+        device const char * w,
+        device const char * res,
+        device       char * cell,
+        device       char * dst,
+        device const char * dyn,
+        uint tpig[[thread_position_in_grid]]) {
+    if ((int) tpig >= args.C*args.S) {
+        return;
+    }
+
+    const int c  = tpig % args.C;
+    const int s  = tpig / args.C;
+    const int K  = args.K;
+    const int K1 = K - 1;
+
+    device const float * pc = (device const float *) (past + s*args.past_nb2 + c*args.past_nb1);
+    device const float * wc = (device const float *) w + c*K;
+    device const float * xc = (device const float *) cur + (int64_t) s*args.Ts*args.C + c;
+    device const float * rc = (device const float *) res + (int64_t) s*args.Ts*args.C + c;
+    device       float * dc = (device       float *) dst + (int64_t) s*args.Ts*args.C + c;
+    device const char  * dh = dyn + (int64_t) s*args.Ts*args.dyn_nb1 + (args.n_heads ? (c/(args.C/args.n_heads))*K*sizeof(float) : 0);
+
+    float x[SHORT_CONV_MAX_K];
+    for (int k = 0; k < K1; ++k) {
+        x[k] = pc[k];
+    }
+
+    for (int t = 0; t < args.Ts; ++t) {
+        const float xt = xc[(int64_t) t*args.C];
+        x[K1] = xt;
+
+        float y = 0.0f;
+        for (int k = 0; k < K; ++k) {
+            y += x[k]*wc[k];
+        }
+        if (args.n_heads) {
+            device const float * d = (device const float *) (dh + t*args.dyn_nb1);
+            for (int lag = 0; lag < K; ++lag) {
+                y += x[K1 - lag]*d[lag];
+            }
+        }
+
+        float o = args.scale*(xt + y) + args.bias;
+        if (args.has_res) {
+            o = rc[(int64_t) t*args.C] + o;
+        }
+        dc[(int64_t) t*args.C] = o;
+
+        for (int k = 0; k < K1; ++k) {
+            x[k] = x[k + 1];
+        }
+    }
+
+    device float * st = (device float *) (cell + s*args.cell_nb1) + c*K1;
+    for (int k = 0; k < K1; ++k) {
+        st[k] = x[k];
+    }
+}
+
 // ref: ggml-cpu/ops.cpp:ggml_compute_forward_ssm_conv
 kernel void kernel_ssm_conv_f32_f32(
         constant ggml_metal_kargs_ssm_conv & args,
@@ -158,6 +226,63 @@ kernel void kernel_ssm_conv_f32_f32_batched_4(
     }
 
     x[0] = FC_ssm_conv_silu ? sumf/(1.0f + exp(-sumf)) : sumf;
+}
+
+#define SSM_CONV_TILE_C 32 // channels per threadgroup, one per lane
+#define SSM_CONV_TILE_T 64 // tokens per threadgroup
+
+// the input is time-contiguous and dst channel-contiguous: a threadgroup stages the inputs of 32 channels with lanes
+// along time and writes each token with lanes along the channels, so both sides are coalesced
+kernel void kernel_ssm_conv_f32_f32_tiled(
+        constant ggml_metal_kargs_ssm_conv & args,
+        device const  void * src0,
+        device const  void * src1,
+        device       float * dst,
+        threadgroup  float * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiitg[[thread_index_in_threadgroup]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]],
+        ushort3  ntg[[threads_per_threadgroup]]) {
+    const int nc = FC_ssm_conv_nc;
+    const int ls = (SSM_CONV_TILE_T + nc) | 1; // odd, so a column read by 32 lanes hits 32 banks
+
+    const int c0 = tgpig.x*SSM_CONV_TILE_C;
+    const int t0 = tgpig.y*SSM_CONV_TILE_T;
+    const int i3 = tgpig.z;
+
+    const int nt = ntg.x*ntg.y;
+    const int nw = SSM_CONV_TILE_T + nc - 1;
+
+    for (int i = tiitg; i < SSM_CONV_TILE_C*nw; i += nt) {
+        const int r = i/nw;
+        const int j = i%nw;
+        const int c = min(c0 + r, (int) args.ne01 - 1);
+        const int t = min(t0 + j, (int) args.ne00 - 1);
+        shmem[r*ls + j] = *(device const float *) ((device const char *) src0 + c*args.nb01 + t*args.nb00 + i3*args.nb02);
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const int c = c0 + tiisg;
+    if (c >= args.ne01) {
+        return;
+    }
+
+    float w[8];
+    for (int k = 0; k < nc; ++k) {
+        w[k] = *(device const float *) ((device const char *) src1 + c*args.nb11 + k*sizeof(float));
+    }
+
+    threadgroup const float * sr = shmem + tiisg*ls;
+    for (int t = sgitg; t < SSM_CONV_TILE_T && t0 + t < args.ne1; t += ntg.y) {
+        float sumf = 0.0f;
+        for (int k = 0; k < nc; ++k) {
+            sumf += sr[t + k]*w[k];
+        }
+        *(device float *) ((device char *) dst + c*args.nb0 + (t0 + t)*args.nb1 + i3*args.nb2) =
+            FC_ssm_conv_silu ? sumf/(1.0f + exp(-sumf)) : sumf;
+    }
 }
 
 // ref: ggml.c:ggml_compute_forward_ssm_scan_f32, Mamba-2 part

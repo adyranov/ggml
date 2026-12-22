@@ -570,7 +570,78 @@ static std::vector<int> ggml_metal_graph_optimize_reorder(const std::vector<node
     return res;
 }
 
+static const ggml_tensor * ggml_metal_base(const ggml_tensor * t) {
+    return t->view_src ? t->view_src : t;
+}
+
+// llama.cpp builds V before it stores K, so the VIEW + SET_ROWS of a ROPE result is not next to the ROPE. move the store,
+// and the empty nodes it reads, up to the ROPE so that the two can fuse
+static void ggml_metal_graph_hoist_rope_set_rows(ggml_cgraph * gf) {
+    std::vector<ggml_tensor *> moved;
+    std::vector<ggml_tensor *> kept;
+
+    for (int i = 1; i < gf->n_nodes; i++) {
+        ggml_tensor * sr = gf->nodes[i];
+        if (sr->op != GGML_OP_SET_ROWS || sr->src[0]->op != GGML_OP_VIEW || sr->src[0]->src[0]->op != GGML_OP_ROPE) {
+            continue;
+        }
+
+        const ggml_tensor * rope = sr->src[0]->src[0];
+
+        int r = i - 1;
+        while (r > 0 && i - r < 32 && gf->nodes[r] != rope) {
+            r--;
+        }
+        if (gf->nodes[r] != rope) {
+            continue;
+        }
+
+        // nodes the store reads move with it and must be empty; the others stay and must not touch its memory
+        moved.assign(1, sr);
+        kept.clear();
+
+        bool ok = true;
+        for (int j = i - 1; j > r && ok; j--) {
+            ggml_tensor * t = gf->nodes[j];
+
+            bool needed = false;
+            for (const ggml_tensor * m : moved) {
+                for (int s = 0; s < GGML_MAX_SRC; s++) {
+                    needed = needed || m->src[s] == t;
+                }
+            }
+
+            if (needed) {
+                ok = ggml_op_is_empty(t->op);
+                moved.push_back(t);
+                continue;
+            }
+
+            for (int s = -1; s < GGML_MAX_SRC && ok; s++) {
+                const ggml_tensor * u = s < 0 ? t : t->src[s];
+                ok = !u || ggml_metal_base(u) != ggml_metal_base(sr);
+            }
+            kept.push_back(t);
+        }
+
+        if (!ok || kept.empty()) {
+            continue;
+        }
+
+        int k = r + 1;
+        for (auto it = moved.rbegin(); it != moved.rend(); ++it) {
+            gf->nodes[k++] = *it;
+        }
+        for (auto it = kept.rbegin(); it != kept.rend(); ++it) {
+            gf->nodes[k++] = *it;
+        }
+        GGML_ASSERT(k == i + 1);
+    }
+}
+
 void ggml_graph_optimize(ggml_cgraph * gf) {
+    ggml_metal_graph_hoist_rope_set_rows(gf);
+
     const int n = gf->n_nodes;
 
     std::vector<node_info> nodes;

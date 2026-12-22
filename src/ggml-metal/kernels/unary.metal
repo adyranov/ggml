@@ -357,6 +357,36 @@ template [[host_name("kernel_swiglu_f16")]] kernel kernel_swiglu_t kernel_swiglu
 template [[host_name("kernel_swiglu_bf16")]] kernel kernel_swiglu_t kernel_swiglu<bfloat>;
 #endif
 
+// the fused situ activation: each step rounds as the separate SCALE, TANH, SIGMOID and MUL kernels do
+kernel void kernel_situ_f32(
+        constant ggml_metal_kargs_situ & args,
+        device const char * gate,
+        device const char * up,
+        device       char * dst,
+        uint3 tgpig[[threadgroup_position_in_grid]],
+        uint3 tpitg[[thread_position_in_threadgroup]],
+        uint3   ntg[[threads_per_threadgroup]],
+        uint3  ntgs[[threadgroups_per_grid]]) {
+    const int i1 = tgpig.y % args.ne1;
+    const int i2 = tgpig.y / args.ne1;
+    const int i3 = tgpig.z;
+
+    device const float * g = (device const float *) (gate + i3*args.nbg3 + i2*args.nbg2 + i1*args.nbg1);
+    device const float * u = (device const float *) (up   + i3*args.nbu3 + i2*args.nbu2 + i1*args.nbu1);
+    device       float * d = (device       float *) (dst  + i3*args.nb3  + i2*args.nb2  + i1*args.nb1);
+
+    for (int i0 = tgpig.x*ntg.x + tpitg.x; i0 < args.ne0; i0 += ntg.x*ntgs.x) {
+        const float x = g[i0];
+        const float y = u[i0];
+
+        const float act = args.s[1]*precise::tanh(args.s[0]*x + args.b[0]) + args.b[1];
+        const float sig = 1 / (1 + exp(-x));
+        const float lin = args.s[3]*precise::tanh(args.s[2]*y + args.b[2]) + args.b[3];
+
+        d[i0] = (act*sig)*lin;
+    }
+}
+
 template<typename T>
 kernel void kernel_swiglu_oai(
         constant ggml_metal_kargs_glu & args,

@@ -18,9 +18,11 @@ extern "C" {
 
 struct ggml_metal_device_props;
 
-// the maximum number of nodes that can be fused in a single kernel
-// (also the maximum length of a packed fusion group during graph optimization)
-#define GGML_METAL_FUSION_MAX 16
+// the maximum number of nodes, views included, that can be fused in a single kernel
+#define GGML_METAL_FUSION_MAX 80
+
+// the maximum length of a packed group of chained patterns during graph optimization; a single pattern may be longer
+#define GGML_METAL_FUSION_CHAIN_MAX 16
 
 typedef enum ggml_metal_fusion_mode {
     // structural checks for the graph optimizer, which runs before the graph tensors are allocated (weights
@@ -43,6 +45,15 @@ typedef enum ggml_metal_fusion_id {
     GGML_METAL_FUSION_MOE_REDUCE,   // MUL + expert VIEWs + ADD chain (MoE output reduction)
     GGML_METAL_FUSION_SSM_CONV_SILU, // SSM_CONV + UNARY (silu)
     GGML_METAL_FUSION_MUL_MAT_ADD,  // MUL_MAT + ADD (residual added in the few-row MMA store)
+    GGML_METAL_FUSION_MUL_MAT_ID_GLU, // MUL_MAT_ID gate + MUL_MAT_ID up + GLU (expert mat-vec)
+    GGML_METAL_FUSION_MOE_AMAX,     // ABS .. EXP + DIV + MUL_MAT_ID + MUL (power-of-two src1 rescale, expert mat-vec)
+    GGML_METAL_FUSION_SITU,         // SCALE, TANH, SCALE, SIGMOID, MUL, SCALE, TANH, SCALE, MUL (situ on a merged gate_up)
+    GGML_METAL_FUSION_L2_CLIP,      // [MUL] + L2_NORM + SCALE [+ MUL] (row clip with optional weight and per-token factor)
+    GGML_METAL_FUSION_SHORT_CONV,   // CONCAT + state CPY + SSM_CONV + ADD + SCALE [+ ADD] (causal short conv, few tokens)
+    GGML_METAL_FUSION_DEPTH_MIX,    // [RMS_NORM] + CONCAT + [REPEAT] + MUL_MAT + SOFT_MAX + CONT + MUL_MAT (softmax mix of a stack)
+    GGML_METAL_FUSION_LOOP_CTRL,    // CONCAT + RMS_NORM + MUL_MAT + 2x (MUL_MAT + TANH + MUL) + SUB + ADD (Inkling 2 loop controller)
+    GGML_METAL_FUSION_ROPE,         // [RMS_NORM + MUL] + ROPE [+ VIEW + SET_ROWS] (q/k norm, rope and the store into the cache)
+    GGML_METAL_FUSION_REL_BIAS,     // PAD + MUL_MAT + SUB (relative-position bias of a weight with zero rows after it)
 } ggml_metal_fusion_id;
 
 struct ggml_metal_fusion; // defined in ggml-metal-fusion.cpp

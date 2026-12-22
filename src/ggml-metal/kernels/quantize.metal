@@ -397,7 +397,8 @@ static void concat_copy(device const char * src, device char * dst, const int n,
     }
 
     constexpr int N = 16/sizeof(T);
-    typedef vec<T, N> T16;
+    // 16 bytes as uint4 for every T: AMD miscompiles 8-wide vectors of 2-byte types
+    typedef uint4 T16;
 
     device const T * x = (device const T *)src;
     device       T * y = (device       T *)dst;
@@ -488,6 +489,46 @@ kernel void kernel_concat(
         device T * y = (device T *)(dst + i3*args.nb3 + i2*args.nb2 + i1*args.nb1 + i0*args.nb0);
 
         *y = *x;
+    }
+}
+
+// dim 0 of a past [ne00, C] and a transposed src1 (channel-contiguous, nb11 == 4) into time-contiguous rows: a
+// threadgroup stages 64 tokens of 32 channels with lanes along the channels and writes them with lanes along time
+kernel void kernel_concat_t_f32(
+        constant ggml_metal_kargs_concat & args,
+        device  const char * src0,
+        device  const char * src1,
+        device        char * dst,
+        threadgroup  float * shmem [[threadgroup(0)]],
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    const int c0 = tgpig.x*32;
+    const int t0 = tgpig.y*64;
+    const int i2 = tgpig.z;
+
+    for (int j = sgitg; j < 64; j += ntg.y) {
+        const int t = t0 + j;
+        const int c = c0 + tiisg;
+        if (t < args.ne10 && c < args.ne1) {
+            shmem[tiisg*65 + j] = *(device const float *) (src1 + t*args.nb10 + c*args.nb11 + i2*args.nb12);
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int r = sgitg; r < 32 && c0 + r < args.ne1; r += ntg.y) {
+        const int c = c0 + r;
+        device char * rd = dst + c*args.nb1 + i2*args.nb2;
+        for (int j = tiisg; j < 64 && t0 + j < args.ne10; j += 32) {
+            *(device float *) (rd + (args.ne00 + t0 + j)*sizeof(float)) = shmem[r*65 + j];
+        }
+        if (tgpig.y == 0) {
+            for (int j = tiisg; j < args.ne00; j += 32) {
+                *(device float *) (rd + j*sizeof(float)) = *(device const float *) (src0 + j*args.nb00 + c*args.nb01 + i2*args.nb02);
+            }
+        }
     }
 }
 

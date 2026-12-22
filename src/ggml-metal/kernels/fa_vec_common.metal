@@ -14,6 +14,7 @@ constant int32_t FC_flash_attn_ext_vec_nsg  [[function_constant(FC_FLASH_ATTN_EX
 constant int32_t FC_flash_attn_ext_vec_nwg  [[function_constant(FC_FLASH_ATTN_EXT_VEC + 23)]];
 constant bool    FC_flash_attn_ext_vec_has_sparse [[function_constant(FC_FLASH_ATTN_EXT_VEC + 5)]];
 constant bool    FC_flash_attn_ext_vec_has_rows   [[function_constant(FC_FLASH_ATTN_EXT_VEC + 6)]];
+constant bool    FC_flash_attn_ext_vec_has_ibias  [[function_constant(FC_FLASH_ATTN_EXT_VEC + 7)]];
 
 template<typename T, typename block_q, void (*deq_t4)(device const block_q *, short, thread T &)>
 struct fa_vec_dequant {
@@ -60,6 +61,9 @@ kernel void kernel_flash_attn_ext_vec(
         device const char * pad,
         device       char * dst,
         device const char * idx,
+        device const char * ibias,
+        device const char * ibins,
+        constant ggml_metal_kargs_flash_attn_ext_ibias & iargs,
         threadgroup  half * shmem_f16 [[threadgroup(0)]],
         uint3   tgpig[[threadgroup_position_in_grid]],
         ushort  tiisg[[thread_index_in_simdgroup]],
@@ -210,6 +214,17 @@ kernel void kernel_flash_attn_ext_vec(
         device const int * rows_list = FC_flash_attn_ext_vec_has_rows ?
             (device const int *) idx + (int64_t)(iq3%args.ne33)*args.ne11 : nullptr;
 
+        // indexed bias rows of each query
+        device const float * pib[Q];
+        device const int   * pibn[Q];
+        if (FC_flash_attn_ext_vec_has_ibias) {
+            FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
+                const int64_t iqf = (int64_t) iq3*args.ne01 + min(iq1*Q + qq, args.ne01 - 1);
+                pib[qq]  = (device const float *) ibias + (iqf*args.ne02 + iq2)*iargs.n_bins;
+                pibn[qq] = (device const int   *) ibins + iqf*iargs.ne_bins;
+            }
+        }
+
         float slope = 1.0f;
 
         // ALiBi
@@ -224,11 +239,22 @@ kernel void kernel_flash_attn_ext_vec(
 
         // loop over the KV cache
         // each simdgroup handles blocks of Q rows and C columns
-        for (int ic0 = iwg*NSG + sgitg; ; ic0 += NWG*NSG) {
-            int ic = ic0*C;
+        // the loop counts the chunk groups of the threadgroup, not the chunks of each simdgroup,
+        // so all simdgroups reach the same barriers: on AMD a simdgroup_barrier waits for the whole
+        // threadgroup. A simdgroup whose chunk is past the end of the cache only joins the barriers
+        const int ng = args.ne11 > iwg*NSG*C ? (args.ne11 - 1 - iwg*NSG*C)/(NWG*NSG*C) + 1 : 0;
+        for (int g = 0; g < ng; ++g) {
+            int ic = ((g*NWG + iwg)*NSG + sgitg)*C;
             if (ic >= args.ne11) {
-                break;
+                if (FC_flash_attn_ext_vec_has_sparse || FC_flash_attn_ext_vec_has_rows) {
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                continue;
             }
+            // the mask column of ic, which the pad path below resets
+            const int ic_col = ic;
 
             device const half * pm[Q];
             FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
@@ -271,11 +297,13 @@ kernel void kernel_flash_attn_ext_vec(
 
             // load the KV row indices for the current block into shared memory
             // note: with kv_rows the pad buffer holds the gathered rows in column order, so no list is needed
-            if (FC_flash_attn_ext_vec_has_sparse || (FC_flash_attn_ext_vec_has_rows && !use_pad)) {
-                FOR_UNROLL (short ii = 0; ii < C/NW; ++ii) {
-                    const short i = ii*NW + tiisg;
+            if (FC_flash_attn_ext_vec_has_sparse || FC_flash_attn_ext_vec_has_rows) {
+                if (FC_flash_attn_ext_vec_has_sparse || !use_pad) {
+                    FOR_UNROLL (short ii = 0; ii < C/NW; ++ii) {
+                        const short i = ii*NW + tiisg;
 
-                    spidx[i] = FC_flash_attn_ext_vec_has_rows ? rows_list[ic + i] : pidx[ic + i];
+                        spidx[i] = FC_flash_attn_ext_vec_has_rows ? rows_list[ic + i] : pidx[ic + i];
+                    }
                 }
                 simdgroup_barrier(mem_flags::mem_threadgroup);
             }
@@ -285,7 +313,9 @@ kernel void kernel_flash_attn_ext_vec(
                     FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
                         const int i11 = spidx[tiisg];
                         if ((iq1*Q + qq) < args.ne01 && i11 >= 0) {
-                            sm[qq*C + tiisg] = pm[qq][i11];
+                            sm[qq*C + tiisg] = FC_flash_attn_ext_vec_has_ibias
+                                ? (half) ((float) pm[qq][i11] + pib[qq][pibn[qq][i11]])
+                                : pm[qq][i11];
                         } else {
                             sm[qq*C + tiisg] = -MAXHALF;
                         }
@@ -294,7 +324,11 @@ kernel void kernel_flash_attn_ext_vec(
                     // the mask is compact: column ic maps to cache row spidx[tiisg]
                     FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
                         if ((iq1*Q + qq) < args.ne01) {
-                            sm[qq*C + tiisg] = pm[qq][ic + tiisg];
+                            float mv = pm[qq][ic + tiisg];
+                            if (FC_flash_attn_ext_vec_has_ibias && ic_col + tiisg < iargs.ne_bins) {
+                                mv += pib[qq][pibn[qq][ic_col + tiisg]];
+                            }
+                            sm[qq*C + tiisg] = (half) mv;
                         } else {
                             sm[qq*C + tiisg] = -MAXHALF;
                         }
@@ -302,7 +336,11 @@ kernel void kernel_flash_attn_ext_vec(
                 } else {
                     FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
                         if ((iq1*Q + qq) < args.ne01) {
-                            sm[qq*C + tiisg] = pm[qq][ic + tiisg];
+                            float mv = pm[qq][ic + tiisg];
+                            if (FC_flash_attn_ext_vec_has_ibias && ic_col + tiisg < iargs.ne_bins) {
+                                mv += pib[qq][pibn[qq][ic_col + tiisg]];
+                            }
+                            sm[qq*C + tiisg] = (half) mv;
                         } else {
                             sm[qq*C + tiisg] = -MAXHALF;
                         }
@@ -320,11 +358,16 @@ kernel void kernel_flash_attn_ext_vec(
             {
                 bool any_finite = false;
                 FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
-                    if (simd_max(sm[qq*C + tiisg]) > -MAXHALF) {
+                    // cast to float to avoid a simd_max(half) miscompile on AMD RDNA
+                    // that otherwise skips valid KV blocks (garbage) or, with no mask,
+                    // all blocks (S=0 -> Inf).
+                    if (simd_max(float(sm[qq*C + tiisg])) > -65504.0f) {
                         any_finite = true;
                     }
                 }
                 if (!any_finite) {
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
                     continue;
                 }
             }

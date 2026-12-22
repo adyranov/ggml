@@ -38,6 +38,7 @@ set(METALLIB_KERNELS_FA_SHARED
 
 set(METALLIB_KERNEL_SOURCES
     kernels/fa_aux.metal
+    kernels/fa_tile.metal
     kernels/fa_f8_e4m3.metal
     kernels/fa_f16.metal
     kernels/fa_f32.metal
@@ -59,6 +60,7 @@ set(METALLIB_KERNEL_SOURCES
     kernels/mul_mv_mma.metal
     kernels/mul_mm.metal
     kernels/mul_mm_tensor.metal
+    kernels/gemm_sm.metal
     kernels/quantize.metal
     kernels/softmax.metal
     kernels/norm.metal
