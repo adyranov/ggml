@@ -113,6 +113,17 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_cpy_transpose(gg
     return res;
 }
 
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_cpy_v4(ggml_metal_library_t lib, ggml_type type) {
+    const char * name = ggml_type_size(type) == 4 ? "kernel_cpy_v4_b32" : "kernel_cpy_v4_b16";
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+    }
+
+    return res;
+}
+
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mat_scale(ggml_metal_library_t lib) {
     const char * name = "kernel_mul_mat_scale";
 
@@ -1554,13 +1565,15 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id(ggml_m
 }
 
 // weights and activations are staged in half precision unless the op asks for full precision
-// or the weights themselves are too wide for half
+// or the weights themselves are too wide for half. Dense BF16 weights keep their bits in the half slab
 static bool ggml_metal_gemm_sm_stage_f32(const ggml_tensor * op) {
     const ggml_type tsrc0 = op->src[0]->type;
 
     const ggml_prec prec = ggml_prec_get_src(op, 1);
 
-    return prec == GGML_PREC_F32 || prec == GGML_PREC_BF16 || tsrc0 == GGML_TYPE_F32 || tsrc0 == GGML_TYPE_BF16;
+    const bool bf16_bits = tsrc0 == GGML_TYPE_BF16 && op->op == GGML_OP_MUL_MAT && op->src[1]->type == GGML_TYPE_F32;
+
+    return prec == GGML_PREC_F32 || prec == GGML_PREC_BF16 || tsrc0 == GGML_TYPE_F32 || (tsrc0 == GGML_TYPE_BF16 && !bf16_bits);
 }
 
 // the tile of the shared-memory GEMM, as rows bm by columns bn
@@ -1593,7 +1606,8 @@ static ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gemm_sm_i
 
     const bool id32 = id && !narrow && op->src[0]->type == GGML_TYPE_MXFP4;
 
-    snprintf(name, 256, "kernel_gemm_sm%s_%s%s", id ? (narrow ? "_id16" : id32 ? "_id32" : "_id") : (narrow ? "_n32" : ""), ggml_type_name(op->src[0]->type), f32 ? "_prec_f32" : "");
+    snprintf(name, 256, "kernel_gemm_sm%s_%s%s%s", id ? (narrow ? "_id16" : id32 ? "_id32" : "_id") : (narrow ? "_n32" : ""), ggml_type_name(op->src[0]->type),
+            op->src[1]->type == GGML_TYPE_F16 ? "_f16" : "", f32 ? "_prec_f32" : "");
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
@@ -2884,24 +2898,14 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_rope_fused(ggml_
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_im2col(ggml_metal_library_t lib, const ggml_tensor * op) {
     assert(op->op == GGML_OP_IM2COL);
 
-    GGML_TENSOR_LOCALS(int64_t, ne0, op->src[0], ne);
-
     GGML_ASSERT(ggml_is_contiguous(op->src[1]));
     GGML_ASSERT(op->src[1]->type == GGML_TYPE_F32);
     GGML_ASSERT(op->type         == GGML_TYPE_F16 || op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_BF16);
 
-    const bool is_2D = ((const int32_t *)(op->op_params))[6] == 1;
-    const int64_t KH = is_2D ? ne01 : 1;
-    const int64_t KW = ne00;
-
     char base[256];
     char name[256];
 
-    if (KH*KW <= 1024) {
-        snprintf(base, 256, "kernel_im2col_%s", ggml_type_name(op->type));
-    } else {
-        snprintf(base, 256, "kernel_im2col_ext_%s", ggml_type_name(op->type));
-    }
+    snprintf(base, 256, "kernel_im2col_%s", ggml_type_name(op->type));
     snprintf(name, 256, "%s", base);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
@@ -2935,7 +2939,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_conv_transpose_1
     return res;
 }
 
-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_col2im_1d(ggml_metal_library_t lib, const ggml_tensor * op) {
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_col2im_1d(ggml_metal_library_t lib, const ggml_tensor * op, bool tiled) {
     assert(op->op == GGML_OP_COL2IM_1D);
 
     GGML_ASSERT(ggml_is_contiguous(op->src[0]));
@@ -2944,7 +2948,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_col2im_1d(ggml_m
     char base[256];
     char name[256];
 
-    snprintf(base, 256, "kernel_col2im_1d_%s", ggml_type_name(op->src[0]->type));
+    snprintf(base, 256, "kernel_col2im_1d%s_%s", tiled ? "_tiled" : "", ggml_type_name(op->src[0]->type));
     snprintf(name, 256, "%s", base);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
@@ -3012,6 +3016,53 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_conv_2d(ggml_met
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
         res = ggml_metal_library_compile_pipeline(lib, base, name, nullptr);
+    }
+
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_conv_sm(ggml_metal_library_t lib, const ggml_tensor * op, bool narrow, bool d3) {
+    assert(op->op == GGML_OP_CONV_2D || op->op == GGML_OP_CONV_3D);
+
+    // F16 kernels stage in half like the im2col path; F32 kernels keep full precision
+    const bool f32 = op->src[0]->type == GGML_TYPE_F32;
+
+    char name[256];
+    snprintf(name, 256, "kernel_conv_sm%s_%s_%s%s", narrow ? "_n32" : "", d3 ? "3d" : "2d",
+            ggml_type_name(op->src[0]->type), f32 ? "_prec_f32" : "");
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+    }
+
+    const int bm = narrow ? GEMM_SM_N32_BM : GEMM_SM_BM;
+    const int bn = narrow ? GEMM_SM_N32_BN : GEMM_SM_BN;
+    const int tm = narrow ? GEMM_SM_N32_TM : GEMM_SM_TM;
+    const int tn = narrow ? GEMM_SM_N32_TN : GEMM_SM_TN;
+
+    res.nr0  = bm;
+    res.nr1  = bn;
+    res.nsg  = (bm/tm)*(bn/tn)/32;
+    // the half-staged weight slab is k-contiguous, like the activation slab
+    const int sza = f32 ? GEMM_SM_BK*(bm + GEMM_SM_PAD_A) : bm*(GEMM_SM_BK + GEMM_SM_PAD_B);
+    res.smem = 2*(sza + bn*(GEMM_SM_BK + GEMM_SM_PAD_B))*(f32 ? sizeof(float) : sizeof(uint16_t));
+
+    return res;
+}
+
+// stage: "w" (kernel transform, of the kernel type), "in" or "out"
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_conv_wino(ggml_metal_library_t lib, const ggml_tensor * op, const char * stage) {
+    char name[256];
+    if (stage[0] == 'w') {
+        snprintf(name, 256, "kernel_conv_wino_w_%s", ggml_type_name(op->src[0]->type));
+    } else {
+        snprintf(name, 256, "kernel_conv_wino_%s", stage);
+    }
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
     }
 
     return res;

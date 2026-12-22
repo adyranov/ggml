@@ -9,6 +9,9 @@ typedef void (im2col_t)(
         uint3 tpitg[[thread_position_in_threadgroup]],
         uint3   ntg[[threads_per_threadgroup]]);
 
+// a threadgroup converts 32 consecutive output columns by 64 consecutive k = (ic, kh, kw) through
+// threadgroup memory: it reads along the input rows and writes along k, both contiguous.
+// grid: (k blocks, column blocks, OH*N), 256 threads
 template <typename T>
 kernel void kernel_im2col(
         constant ggml_metal_kargs_im2col & args,
@@ -18,45 +21,52 @@ kernel void kernel_im2col(
         uint3  tgpg[[threadgroups_per_grid]],
         uint3 tpitg[[thread_position_in_threadgroup]],
         uint3   ntg[[threads_per_threadgroup]]) {
-//    const int64_t IC = tgpg[0];
-    const int64_t OH = tgpg[1];
-    const int64_t OW = tgpg[2];
+    threadgroup T tile[64][33];
 
-    const int64_t KH = ntg[1];
-    const int64_t KW = ntg[2];
+    const int32_t k0  = tgpig.x*64;
+    const int32_t ow0 = tgpig.y*32;
+    const int32_t ioh = tgpig.z % args.OH;
+    const int32_t in  = tgpig.z / args.OH;
 
-          int64_t in  = tpitg[0];
-    const int64_t ikh = tpitg[1];
-    const int64_t ikw = tpitg[2];
+    const short t = tpitg.x;
 
-    const int64_t iic = tgpig[0];
-    const int64_t ioh = tgpig[1];
-    const int64_t iow = tgpig[2];
+    {
+        const short   c   = t % 32;
+        const int32_t iow = ow0 + c;
 
-    const int64_t iiw = iow*args.s0 + ikw*args.d0 - args.p0;
-    const int64_t iih = ioh*args.s1 + ikh*args.d1 - args.p1;
+        for (short j = t/32; j < 64; j += 8) {
+            const int32_t k = k0 + j;
 
-    int64_t offset_dst = (in*OH*OW + ioh*OW + iow)*args.CHW + (iic*(KH*KW) + ikh*KW + ikw);
+            float v = 0.0f;
+            if (k < args.CHW && iow < args.OW) {
+                const int32_t iic = k/args.KHW;
+                const int32_t ihw = k - iic*args.KHW;
+                const int32_t ikh = ihw/args.KW;
+                const int32_t ikw = ihw - ikh*args.KW;
 
-    device T * pdst = (device T *) (dst);
+                const int32_t iiw = iow*args.s0 + ikw*args.d0 - args.p0;
+                const int32_t iih = ioh*args.s1 + ikh*args.d1 - args.p1;
 
-    if (iih < 0 || iih >= args.IH || iiw < 0 || iiw >= args.IW) {
-        while (in < args.N) {
-            pdst[offset_dst] = T(0.0f);
-            offset_dst += ntg[0]*args.CHW*OH*OW;
-
-            in += ntg[0];
+                if (iih >= 0 && iih < args.IH && iiw >= 0 && iiw < args.IW) {
+                    v = x[in*args.ofs0 + iic*args.ofs1 + (uint64_t) iih*args.IW + iiw];
+                }
+            }
+            tile[j][c] = T(v);
         }
-    } else {
-        int64_t offset_src = in*args.ofs0 + iic*args.ofs1 + iih*args.IW + iiw;
+    }
 
-        while (in < args.N) {
-            pdst[offset_dst] = T(x[offset_src]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            offset_dst += ntg[0]*args.CHW*OH*OW;
-            offset_src += ntg[0]*args.ofs0;
+    {
+        const short   j = t % 64;
+        const int32_t k = k0 + j;
 
-            in += ntg[0];
+        if (k < args.CHW) {
+            device T * pdst = (device T *) dst + ((uint64_t) (in*args.OH + ioh)*args.OW + ow0)*args.CHW + k;
+
+            for (short c = t/64; c < 32 && ow0 + c < args.OW; c += 4) {
+                pdst[(uint64_t) c*args.CHW] = tile[j][c];
+            }
         }
     }
 }
@@ -65,63 +75,6 @@ template [[host_name("kernel_im2col_f32")]] kernel im2col_t kernel_im2col<float>
 template [[host_name("kernel_im2col_f16")]] kernel im2col_t kernel_im2col<half>;
 #if defined(GGML_METAL_HAS_BF16)
 template [[host_name("kernel_im2col_bf16")]] kernel im2col_t kernel_im2col<bfloat>;
-#endif
-
-// TODO: optimize
-typedef void (im2col_ext_t)(
-        constant ggml_metal_kargs_im2col & args,
-        device const float * x,
-        device        char * dst,
-        uint3 tgpig[[threadgroup_position_in_grid]],
-        uint3  tgpg[[threadgroups_per_grid]],
-        uint3 tpitg[[thread_position_in_threadgroup]],
-        uint3   ntg[[threads_per_threadgroup]]);
-
-template <typename T>
-kernel void kernel_im2col_ext(
-        constant ggml_metal_kargs_im2col & args,
-        device const float * x,
-        device        char * dst,
-        uint3 tgpig[[threadgroup_position_in_grid]],
-        uint3  tgpg[[threadgroups_per_grid]],      // tgpg[0] = D x IC x KH x KW, CHW = IC x KH x KW
-        uint3 tpitg[[thread_position_in_threadgroup]],
-        uint3   ntg[[threads_per_threadgroup]]) {  // [M, 1, 1]
-    const int64_t KHW = (int64_t)args.KHW;
-
-    const int64_t d   = tgpig[0] / args.CHW;
-    const int64_t chw = tgpig[0] % args.CHW;
-    const int64_t tgpig_0 = chw / KHW;  // 0 ~ (IC - 1)
-    const int64_t HW = tgpig[0] % KHW;
-
-    const int64_t tpitg_0 = (d * ntg[0]) + tpitg[0];
-    if (tpitg_0 >= args.N) {
-        return;
-    }
-
-    const int64_t tpitg_1 = HW / args.KW;
-    const int64_t tpitg_2 = HW % args.KW;
-
-    const int64_t iiw = tgpig[2] * args.s0 + tpitg_2 * args.d0 - args.p0;
-    const int64_t iih = tgpig[1] * args.s1 + tpitg_1 * args.d1 - args.p1;
-
-    const int64_t offset_dst =
-        (tpitg_0 * tgpg[1] * tgpg[2] + tgpig[1] * tgpg[2] + tgpig[2]) * args.CHW +
-        (tgpig_0 * KHW + tpitg_1 * args.KW + tpitg_2);
-
-    device T * pdst = (device T *) (dst);
-
-    if (iih < 0 || iih >= args.IH || iiw < 0 || iiw >= args.IW) {
-        pdst[offset_dst] = T(0.0f);
-    } else {
-        const int64_t offset_src = tpitg_0 * args.ofs0 + tgpig_0 * args.ofs1;
-        pdst[offset_dst] = T(x[offset_src + iih * args.IW + iiw]);
-    }
-}
-
-template [[host_name("kernel_im2col_ext_f32")]] kernel im2col_ext_t kernel_im2col_ext<float>;
-template [[host_name("kernel_im2col_ext_f16")]] kernel im2col_ext_t kernel_im2col_ext<half>;
-#if defined(GGML_METAL_HAS_BF16)
-template [[host_name("kernel_im2col_ext_bf16")]] kernel im2col_ext_t kernel_im2col_ext<bfloat>;
 #endif
 
 template <typename T>
@@ -164,6 +117,77 @@ template [[host_name("kernel_col2im_1d_f32")]]  kernel void kernel_col2im_1d<flo
 template [[host_name("kernel_col2im_1d_f16")]]  kernel void kernel_col2im_1d<half>(constant ggml_metal_kargs_col2im_1d &, device const half *, device half *, uint, uint, uint);
 #if defined(GGML_METAL_HAS_BF16)
 template [[host_name("kernel_col2im_1d_bf16")]] kernel void kernel_col2im_1d<bfloat>(constant ggml_metal_kargs_col2im_1d &, device const bfloat *, device bfloat *, uint, uint, uint);
+#endif
+
+// a threadgroup owns COL2IM_TILE_T input columns (plus the earlier columns that overlap them) of OCT output channels:
+// the columns are read along their contiguous (channel, tap) axis and the outputs written along time, transposed
+// through threadgroup memory; the gather above reads runs of only s0 elements
+template <typename T>
+kernel void kernel_col2im_1d_tiled(
+        constant ggml_metal_kargs_col2im_1d & args,
+        device const T * col,
+        device       T * dst,
+        threadgroup float * sh [[threadgroup(0)]],
+        uint2   tgpig [[threadgroup_position_in_grid]],
+        ushort2 tpig2 [[thread_position_in_threadgroup]],
+        ushort2 ntg2  [[threads_per_threadgroup]]) {
+    const int tpitg = tpig2.x;
+    const int ntg   = ntg2.x;
+    const int K   = args.K;
+    const int s0  = args.s0;
+    const int OCT = args.oct;
+    const int W   = OCT*K;            // one row of the tile
+    const int H   = (K + s0 - 1)/s0 - 1; // earlier columns that reach into the tile
+
+    const int b0  = tgpig.x*COL2IM_TILE_T;
+    const int oc0 = tgpig.y*OCT;
+    const int c0  = oc0*K;
+    const int nc  = min(W, args.K_OC - c0);
+
+    const int rows = COL2IM_TILE_T + H;
+
+    for (int i = tpitg; i < rows*W; i += ntg) {
+        const int r    = i / W;
+        const int c    = i - r*W;
+        const int t_in = b0 - H + r;
+        sh[i] = (c < nc && t_in >= 0 && t_in < args.T_in) ? float(col[(int64_t) t_in*args.K_OC + c0 + c]) : 0.0f;
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const int nt = COL2IM_TILE_T*s0;
+
+    for (int i = tpitg; i < OCT*nt; i += ntg) {
+        const int ocl   = i / nt;
+        const int tt    = i - ocl*nt;
+        const int oc    = oc0 + ocl;
+        const int t_abs = b0*s0 + tt;
+        const int t_out = t_abs - args.p0;
+
+        if (oc >= args.OC || t_out < 0 || t_out >= args.T_out) {
+            continue;
+        }
+
+        // t_abs = t_in*s0 + k with 0 <= k < K; t_in >= b0 - H always holds for k < K
+        const int t_hi = b0 + tt/s0;
+
+        float sum = 0.0f;
+        for (int t_in = t_hi; t_in >= b0 - H; --t_in) {
+            const int k = t_abs - t_in*s0;
+            if (k >= K) {
+                break;
+            }
+            sum += sh[(t_in - b0 + H)*W + ocl*K + k];
+        }
+
+        dst[t_out + (int64_t) oc*args.T_out] = T(sum);
+    }
+}
+
+template [[host_name("kernel_col2im_1d_tiled_f32")]]  kernel void kernel_col2im_1d_tiled<float>(constant ggml_metal_kargs_col2im_1d &, device const float *, device float *, threadgroup float *, uint2, ushort2, ushort2);
+template [[host_name("kernel_col2im_1d_tiled_f16")]]  kernel void kernel_col2im_1d_tiled<half>(constant ggml_metal_kargs_col2im_1d &, device const half *, device half *, threadgroup float *, uint2, ushort2, ushort2);
+#if defined(GGML_METAL_HAS_BF16)
+template [[host_name("kernel_col2im_1d_tiled_bf16")]] kernel void kernel_col2im_1d_tiled<bfloat>(constant ggml_metal_kargs_col2im_1d &, device const bfloat *, device bfloat *, threadgroup float *, uint2, ushort2, ushort2);
 #endif
 
 template <typename TK>
@@ -642,7 +666,8 @@ typedef void (conv_transpose_1d_t)(
         device const float * src1,
         device        char * dst,
         uint3   tgpig[[threadgroup_position_in_grid]],
-        uint3    tgpg[[threadgroups_per_grid]]);
+        uint3    tgpg[[threadgroups_per_grid]],
+        ushort  tiisg[[thread_index_in_simdgroup]]);
 
 template <typename T>
 kernel void kernel_conv_transpose_1d(
@@ -651,7 +676,8 @@ kernel void kernel_conv_transpose_1d(
         device const float * src1,
         device        char * dst,
         uint3   tgpig[[threadgroup_position_in_grid]],
-        uint3   tgpg[[threadgroups_per_grid]]) {
+        uint3   tgpg[[threadgroups_per_grid]],
+        ushort  tiisg[[thread_index_in_simdgroup]]) {
 
     // For output position j on the time axis, only input positions
     //   i such that i*s0 <= j < i*s0 + K
@@ -671,9 +697,10 @@ kernel void kernel_conv_transpose_1d(
     int32_t i_max = j / s0;
     if (i_max > IL - 1) i_max = IL - 1;
 
+    // the input channels are split across the simdgroup
     float v = 0.0f;
     if (i_min <= i_max) {
-        for (int64_t c = 0; c < args.IC; c++) {
+        for (int64_t c = tiisg; c < args.IC; c += N_SIMDWIDTH) {
             const int32_t kernel_offset = c * tgpg[1] * K + K * tgpig[1];
             const int32_t input_offset  = c * IL;
 
@@ -683,9 +710,12 @@ kernel void kernel_conv_transpose_1d(
         }
     }
 
-    device float * dst_ptr = (device float *) (dst + tgpig[0] * args.nb0 + tgpig[1] * args.nb1);
+    v = simd_sum(v);
 
-    dst_ptr[0] = v;
+    if (tiisg == 0) {
+        device float * dst_ptr = (device float *) (dst + tgpig[0] * args.nb0 + tgpig[1] * args.nb1);
+        dst_ptr[0] = v;
+    }
 }
 
 template [[host_name("kernel_conv_transpose_1d_f32_f32")]]
@@ -695,7 +725,8 @@ kernel void kernel_conv_transpose_1d<float>(
     device const float * src1,
     device        char * dst,
     uint3   tgpig[[threadgroup_position_in_grid]],
-    uint3    tgpg[[threadgroups_per_grid]]);
+    uint3    tgpg[[threadgroups_per_grid]],
+    ushort  tiisg[[thread_index_in_simdgroup]]);
 
 template [[host_name("kernel_conv_transpose_1d_f16_f32")]]
 kernel void kernel_conv_transpose_1d<half>(
@@ -704,7 +735,8 @@ kernel void kernel_conv_transpose_1d<half>(
     device const float * src1,
     device        char * dst,
     uint3   tgpig[[threadgroup_position_in_grid]],
-    uint3    tgpg[[threadgroups_per_grid]]);
+    uint3    tgpg[[threadgroups_per_grid]],
+    ushort  tiisg[[thread_index_in_simdgroup]]);
 
 
 typedef void (conv_transpose_2d_t)(

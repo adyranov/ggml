@@ -906,6 +906,14 @@ void add_eval_cases_conv(std::vector<std::unique_ptr<test_case>> & test_cases) {
         test_cases.emplace_back(new test_conv_2d({ 54, 78, 32, 3 }, { 3, 3, 32, 128 }, kernel_type, 1, 1, 0, 0, 1, 1));
         test_cases.emplace_back(new test_conv_2d({ 40, 24, 32, 1 }, { 3, 3, 32, 112 }, kernel_type, 1, 1, 1, 1, 1, 1));
     }
+    // K = KW*KH*IC a multiple of 32: dilated 1-D audio convolutions, 1x1, strided and dilated 2-D
+    for (auto kernel_type : {GGML_TYPE_F32, GGML_TYPE_F16}) {
+        test_cases.emplace_back(new test_conv_2d({ 1000, 1, 256, 1 }, { 7, 1, 256, 128 }, kernel_type, 1, 1, 9, 0, 3, 1, false));
+        test_cases.emplace_back(new test_conv_2d({ 333, 1, 64, 2 }, { 1, 1, 64, 48 }, kernel_type, 1, 1, 0, 0, 1, 1, false));
+        test_cases.emplace_back(new test_conv_2d({ 300, 1, 20, 1 }, { 5, 1, 20, 40 }, kernel_type, 1, 1, 4, 0, 2, 1, false)); // K tail
+        test_cases.emplace_back(new test_conv_2d({ 500, 1, 64, 1 }, { 7, 1, 64, 2 }, kernel_type, 1, 1, 3, 0, 1, 1, false));  // few channels
+        test_cases.emplace_back(new test_conv_2d({ 37, 29, 32, 2 }, { 3, 3, 32, 70 }, kernel_type, 2, 1, 1, 2, 1, 2, false));
+    }
     test_cases.emplace_back(new test_conv_2d({ 19, 17, 8, 2 }, { 3, 3, 8, 65 }, GGML_TYPE_F16, 1, 1, 1, 1, 1, 1));
     test_cases.emplace_back(new test_conv_2d({ 19, 17, 16, 3 }, { 3, 3, 16, 33 }, GGML_TYPE_F16, 2, 3, 4, 2, 2, 1));
     test_cases.emplace_back(new test_conv_2d({ 13, 11, 16, 3 }, { 1, 1, 16, 33 }, GGML_TYPE_F16, 1, 1, 0, 0, 1, 1));
@@ -946,6 +954,10 @@ void add_eval_cases_conv(std::vector<std::unique_ptr<test_case>> & test_cases) {
         }
         // VAE conv_out again, with the filter at an odd offset in its buffer
         test_cases.emplace_back(new test_conv_2d({ 13, 11, 128, 1 }, { 3, 3, 128, 3 }, kernel_type, 1, 1, 1, 1, 1, 1, false, 1));
+        // 3x3 convolutions with partial 4x4 output tiles, and enough channels to split the kernel into groups
+        test_cases.emplace_back(new test_conv_2d({ 35, 29,  64, 2 }, { 3, 3,  64,  96 }, kernel_type, 1, 1, 1, 1, 1, 1, false));
+        test_cases.emplace_back(new test_conv_2d({ 38, 30,  72, 1 }, { 3, 3,  72,  80 }, kernel_type, 1, 1, 0, 2, 1, 1, true));
+        test_cases.emplace_back(new test_conv_2d({ 40, 40, 512, 1 }, { 3, 3, 512, 512 }, kernel_type, 1, 1, 1, 1, 1, 1, false));
     }
 
     test_cases.emplace_back(new test_conv_2d_dw({17, 34, 9, 1}, {3, 3, 1, 9},  GGML_TYPE_F32, 1, 0, 1, false));
@@ -1026,6 +1038,9 @@ void add_eval_cases_conv(std::vector<std::unique_ptr<test_case>> & test_cases) {
             }
         }
         test_cases.emplace_back(new test_conv_3d(2, 4097, 2, 32, 16, 128, 1, 1, 1, 1, 1, 1, 0, 0, 0, 1, 1, 1, kernel_type));
+        // 3x3x3 with many channels: padded depth, and dilated depth taps without padding
+        test_cases.emplace_back(new test_conv_3d(2, 64, 5, 19, 23, 80, 3, 3, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, kernel_type));
+        test_cases.emplace_back(new test_conv_3d(1, 64, 6, 26, 30, 64, 3, 3, 3, 1, 1, 1, 1, 1, 0, 1, 1, 2, kernel_type));
         // Case with kernel size 1
         test_cases.emplace_back(new test_conv_3d(1, 4, 8, 8, 8, 8, 1, 1, 1, 1, 1, 1, 0, 0, 0, 1, 1, 1, kernel_type));
         test_cases.emplace_back(new test_conv_3d(2, 8, 5, 11, 9, 65, 3, 3, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, kernel_type));
@@ -1037,6 +1052,10 @@ void add_eval_cases_conv(std::vector<std::unique_ptr<test_case>> & test_cases) {
         test_cases.emplace_back(new test_conv_3d(1, 32, 4, 20, 36, 96, 3, 3, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, kernel_type));
         test_cases.emplace_back(new test_conv_3d(1, 16, 3, 18, 34, 80, 3, 3, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, kernel_type));
         test_cases.emplace_back(new test_conv_3d(2, 8, 5, 7, 9, 17, 3, 3, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, kernel_type, 1));
+        // K = IC*KD*KH*KW a multiple of 32: depth stride, padding and dilation, several images, OC below 64
+        test_cases.emplace_back(new test_conv_3d(2, 32, 7, 12, 10, 48, 3, 3, 3, 1, 2, 2, 1, 1, 1, 1, 1, 2, kernel_type));
+        test_cases.emplace_back(new test_conv_3d(1, 64, 3, 16, 16, 128, 3, 3, 3, 1, 1, 1, 1, 1, 0, 1, 1, 1, kernel_type));
+        test_cases.emplace_back(new test_conv_3d(2, 32, 4, 9, 7, 70, 1, 3, 3, 2, 1, 1, 1, 0, 0, 1, 2, 1, kernel_type));
         test_cases.emplace_back(new test_conv_3d(1, 1, 2, 2, 2, 1, 1, 1, 0, 1, 1, 1, 0, 0, 0, 1, 1, 1, kernel_type));
         test_cases.emplace_back(new test_conv_3d(1, 1, 2, 2, 2, 1, 1, 0, 1, 1, 1, 1, 0, 0, 0, 1, 1, 1, kernel_type));
         test_cases.emplace_back(new test_conv_3d(1, 1, 2, 2, 2, 1, 0, 1, 1, 1, 1, 1, 0, 0, 0, 1, 1, 1, kernel_type));
@@ -1094,6 +1113,11 @@ void add_eval_cases_conv(std::vector<std::unique_ptr<test_case>> & test_cases) {
         test_cases.emplace_back(new test_col2im_1d(type, 2, 3, 9, 3, 0));     // kernel < stride, gap positions are zeroed
         test_cases.emplace_back(new test_col2im_1d(type, 5, 4, 11, 2, 0));    // kernel not a multiple of stride, alternating overlap
         test_cases.emplace_back(new test_col2im_1d(type, 8, 4, 13, 4, 2));    // padding = stride/2 (DAC causal cropping)
+        test_cases.emplace_back(new test_col2im_1d(type, 4, 128, 3000, 2, 1)); // several column tiles and channel groups
+        test_cases.emplace_back(new test_col2im_1d(type, 8, 100, 700, 4, 2));  // partial channel group
+        test_cases.emplace_back(new test_col2im_1d(type, 20, 50, 300, 10, 5));
+        test_cases.emplace_back(new test_col2im_1d(type, 12, 70, 500, 6, 3));
+        test_cases.emplace_back(new test_col2im_1d(type, 96, 3, 50, 4, 0));    // too large for threadgroup memory
         test_cases.emplace_back(new test_col2im_1d(type, 4, 3, 1, 2, 0));     // single column, pure kernel unfold
         test_cases.emplace_back(new test_col2im_1d(type, 16, 1, 197, 8, 0));   // OC = 1, mono output stage
         test_cases.emplace_back(new test_col2im_1d(type, 1, 5, 13, 3, 0));     // K = 1 with stride > 1, sparse scatter

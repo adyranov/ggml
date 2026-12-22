@@ -168,6 +168,39 @@ template [[host_name("kernel_cpy_transpose_bf16_f16")]] kernel kernel_cpy_transp
 template [[host_name("kernel_cpy_transpose_bf16_bf16")]] kernel kernel_cpy_transpose_t kernel_cpy_transpose_t_t<bfloat, bfloat>;
 #endif
 
+// same type, rows contiguous on both sides: four elements per thread, ntg.y rows per threadgroup, and up to
+// four vectors per thread along long rows. T4 moves the bits only (uint4 for 4-byte types, ushort4 for 2-byte)
+template<typename T4>
+kernel void kernel_cpy_v4(
+        constant ggml_metal_kargs_cpy & args,
+        device  const char * src0,
+        device        char * dst,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    const int32_t i01 = tgpig[1]*ntg[1] + tpitg[1];
+    const int32_t i02 = tgpig[2] % args.ne02;
+    const int32_t i03 = tgpig[2] / args.ne02;
+
+    if (i01 >= args.ne01) {
+        return;
+    }
+
+    device const T4 * src = (device const T4 *) (src0 + i03*args.nb03 + i02*args.nb02 + (uint64_t) i01*args.nb01);
+    device       T4 * out = (device       T4 *) (dst  + i03*args.nb3  + i02*args.nb2  + (uint64_t) i01*args.nb1);
+
+    const int32_t n4 = args.ne00/4;
+
+    for (int32_t i = tgpig[0]*ntg[0]*4 + tpitg[0], j = 0; j < 4 && i < n4; i += ntg[0], j++) {
+        out[i] = src[i];
+    }
+}
+
+typedef decltype(kernel_cpy_v4<uint4>) kernel_cpy_v4_t;
+
+template [[host_name("kernel_cpy_v4_b32")]] kernel kernel_cpy_v4_t kernel_cpy_v4<uint4>;
+template [[host_name("kernel_cpy_v4_b16")]] kernel kernel_cpy_v4_t kernel_cpy_v4<ushort4>;
+
 template<typename T1>
 kernel void kernel_cpy_f8_e4m3_t(
         constant ggml_metal_kargs_cpy & args,
