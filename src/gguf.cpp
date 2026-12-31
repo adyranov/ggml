@@ -297,6 +297,10 @@ struct gguf_reader {
             }
         }
         dst.resize(n);
+        if constexpr (!std::is_same<T, bool>::value && !std::is_same<T, std::string>::value) {
+            // one read for the whole array: a read per element is a locked fread per byte for embedded blobs
+            return read_raw(dst.data(), n * sizeof(T)) == n * sizeof(T);
+        }
         for (size_t i = 0; i < dst.size(); ++i) {
             if constexpr (std::is_same<T, bool>::value) {
                 bool tmp;
